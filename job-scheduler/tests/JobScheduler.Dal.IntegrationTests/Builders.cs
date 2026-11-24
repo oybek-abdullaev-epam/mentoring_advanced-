@@ -3,11 +3,23 @@ using JobScheduler.Dal.Common;
 using JobScheduler.Dal.Contracts;
 using JobScheduler.Dal.JobDetails;
 using JobScheduler.Dal.JobOrchestrator;
+using JobScheduler.Dal.Sharding;
 
 namespace JobScheduler.Dal.IntegrationTests;
 
 public static class Builders
 {
+    // A v7 id whose last byte maps to the given bucket (byte % 64). The two high bits stay random so ids keep entropy.
+    public static Guid NewIdInBucket(int bucket)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegative(bucket);
+        ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual(bucket, ShardMap.BucketCount);
+
+        var bytes = Ids.NewId().ToByteArray();
+        bytes[15] = (byte)(bucket + 64 * Random.Shared.Next(0, 4));
+        return new Guid(bytes);
+    }
+
     public static string UniqueName() => $"it-{Guid.NewGuid():N}";
 
     // A whole-minute instant in 2001-2002: far from the seed rows (2099) and from real "now", so a claim at this

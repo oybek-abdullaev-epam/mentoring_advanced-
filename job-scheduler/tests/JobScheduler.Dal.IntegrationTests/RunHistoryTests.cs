@@ -13,14 +13,15 @@ public class RunHistoryTests(AzureSqlFixture fixture, ITestOutputHelper output) 
         Assert.SkipUnless(Fixture.HasReportingDatabase, "JobSchedulerDal:JobOrchestrator:ReportingDatabase is not configured");
 
         var now = Builders.SyntheticNow();
-        var snapshot = Builders.DueSnapshot(now);
+        // Pinned to bucket 1 so the job is on shard 0, the one with the named reporting replica.
+        var snapshot = Builders.DueSnapshot(now, jobId: Builders.NewIdInBucket(1));
         Cleaner.TrackSnapshot(snapshot.JobId);
         await Fixture.Snapshots.UpsertAsync(snapshot, Ct);
 
         // One-minute recurrence: claims one minute apart produce three consecutive windows.
         for (var minute = 0; minute < 3; minute++)
         {
-            await Fixture.Runs.ClaimDueJobsAsync(now.AddMinutes(minute), 100, TimeSpan.FromMinutes(5), Ct);
+            await Fixture.Runs.ClaimDueJobsAsync(Fixture.Shards.Resolve(snapshot.JobId).ShardId, now.AddMinutes(minute), 100, TimeSpan.FromMinutes(5), Ct);
         }
 
         var (history, elapsed) = await Polling.UntilAsync<IReadOnlyList<JobRunView>>(

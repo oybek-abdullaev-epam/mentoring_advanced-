@@ -4,6 +4,7 @@ using JobScheduler.Dal.Common;
 using JobScheduler.Dal.Connections;
 using JobScheduler.Dal.JobDetails;
 using JobScheduler.Dal.JobOrchestrator;
+using JobScheduler.Dal.Sharding;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
@@ -27,7 +28,7 @@ public static class ServiceCollectionExtensions
 
         services.TryAddSingleton<AzureSqlTokenProvider>();
         services.TryAddSingleton<ISqlConnectionFactory<JobDetailsDb>, SqlConnectionFactory<JobDetailsDb>>();
-        services.TryAddSingleton<ISqlConnectionFactory<JobOrchestratorDb>, SqlConnectionFactory<JobOrchestratorDb>>();
+        services.TryAddSingleton<IShardedSqlConnectionFactory, ShardedSqlConnectionFactory>();
 
         services.TryAddSingleton<IJobRepository, JobRepository>();
         services.TryAddSingleton<IJobScheduleSnapshotRepository, JobScheduleSnapshotRepository>();

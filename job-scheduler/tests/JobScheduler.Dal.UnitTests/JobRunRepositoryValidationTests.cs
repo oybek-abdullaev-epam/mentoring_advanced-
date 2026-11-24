@@ -1,7 +1,9 @@
 using JobScheduler.Dal.Connections;
 using JobScheduler.Dal.Contracts;
 using JobScheduler.Dal.JobOrchestrator;
+using JobScheduler.Dal.Sharding;
 using Microsoft.Data.SqlClient;
+using Microsoft.Extensions.Logging.Abstractions;
 
 namespace JobScheduler.Dal.UnitTests;
 
@@ -11,19 +13,39 @@ public class JobRunRepositoryValidationTests
 
     private sealed class ThrowingConnectionFactory : ISqlConnectionFactory<JobOrchestratorDb>
     {
-        public int OpenCalls { get; private set; }
+        private int _openCalls;
+
+        public int OpenCalls => _openCalls;
 
         public Task<SqlConnection> OpenAsync(DbRole role, CancellationToken ct = default)
         {
-            OpenCalls++;
+            Interlocked.Increment(ref _openCalls);
             throw new ConnectionRequestedException();
         }
 
         public Task<T> ExecuteAsync<T>(DbRole role, Func<SqlConnection, int, CancellationToken, Task<T>> operation, CancellationToken ct = default)
         {
-            OpenCalls++;
+            Interlocked.Increment(ref _openCalls);
             throw new ConnectionRequestedException();
         }
+    }
+
+    // Two shards (buckets 0-31 and 32-63). Every known shard shares one counting factory.
+    private sealed class ThrowingShardedFactory(ThrowingConnectionFactory inner) : IShardedSqlConnectionFactory
+    {
+        public ShardMap Map { get; } = ShardMap.Create(new JobSchedulerDalOptions
+        {
+            JobOrchestratorShards =
+            [
+                new ShardOptions { ShardId = 0, ConnectionString = "Server=a;Database=s0;", FirstBucket = 0, LastBucket = 31 },
+                new ShardOptions { ShardId = 1, ConnectionString = "Server=a;Database=s1;", FirstBucket = 32, LastBucket = 63 },
+            ],
+        });
+
+        public ShardRoute Resolve(Guid jobId) => ShardResolver.Resolve(Map, jobId);
+
+        public ISqlConnectionFactory<JobOrchestratorDb> ForShard(int shardId) =>
+            Map.ShardIds.Contains(shardId) ? inner : throw new ArgumentOutOfRangeException(nameof(shardId));
     }
 
     private static readonly DateTime Now = new(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc);
@@ -32,8 +54,12 @@ public class JobRunRepositoryValidationTests
     private static (JobRunRepository Repository, ThrowingConnectionFactory Factory) Create()
     {
         var factory = new ThrowingConnectionFactory();
-        return (new JobRunRepository(factory, TimeProvider.System), factory);
+        return (new JobRunRepository(new ThrowingShardedFactory(factory), TimeProvider.System, NullLogger<JobRunRepository>.Instance), factory);
     }
+
+    private static readonly DateTime LocalTime = DateTime.SpecifyKind(Now, DateTimeKind.Local);
+
+    private static RunKey Key(DateTime? scheduledFor = null) => new(Guid.NewGuid(), Guid.NewGuid(), scheduledFor ?? Now);
 
     public static TheoryData<JobRunStatus, JobRunStatus> DisallowedTransitions => new()
     {
@@ -53,7 +79,7 @@ public class JobRunRepositoryValidationTests
         var (repository, factory) = Create();
 
         await Assert.ThrowsAsync<InvalidOperationException>(() =>
-            repository.TryUpdateStatusAsync(Guid.NewGuid(), expected, next, Now, null, CancellationToken.None));
+            repository.TryUpdateStatusAsync(Key(), expected, next, Now, null, CancellationToken.None));
 
         Assert.Equal(0, factory.OpenCalls);
     }
@@ -64,7 +90,7 @@ public class JobRunRepositoryValidationTests
         var (repository, factory) = Create();
 
         await Assert.ThrowsAsync<ConnectionRequestedException>(() =>
-            repository.TryUpdateStatusAsync(Guid.NewGuid(), JobRunStatus.Pending, JobRunStatus.Running, Now, null, CancellationToken.None));
+            repository.TryUpdateStatusAsync(Key(), JobRunStatus.Pending, JobRunStatus.Running, Now, null, CancellationToken.None));
 
         Assert.Equal(1, factory.OpenCalls);
     }
@@ -78,7 +104,7 @@ public class JobRunRepositoryValidationTests
         var (repository, factory) = Create();
 
         await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() =>
-            repository.ClaimDueJobsAsync(Now, batchSize, Lease, CancellationToken.None));
+            repository.ClaimDueJobsAsync(0, Now, batchSize, Lease, CancellationToken.None));
 
         Assert.Equal(0, factory.OpenCalls);
     }
@@ -91,7 +117,7 @@ public class JobRunRepositoryValidationTests
         var (repository, factory) = Create();
 
         await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() =>
-            repository.ClaimDueJobsAsync(Now, 10, TimeSpan.FromSeconds(leaseSeconds), CancellationToken.None));
+            repository.ClaimDueJobsAsync(0, Now, 10, TimeSpan.FromSeconds(leaseSeconds), CancellationToken.None));
 
         Assert.Equal(0, factory.OpenCalls);
     }
@@ -102,7 +128,7 @@ public class JobRunRepositoryValidationTests
         var (repository, factory) = Create();
 
         await Assert.ThrowsAsync<ArgumentException>(() =>
-            repository.ClaimDueJobsAsync(DateTime.SpecifyKind(Now, DateTimeKind.Local), 10, Lease, CancellationToken.None));
+            repository.ClaimDueJobsAsync(0, DateTime.SpecifyKind(Now, DateTimeKind.Local), 10, Lease, CancellationToken.None));
 
         Assert.Equal(0, factory.OpenCalls);
     }
@@ -113,7 +139,7 @@ public class JobRunRepositoryValidationTests
         var (repository, _) = Create();
 
         await Assert.ThrowsAsync<ConnectionRequestedException>(() =>
-            repository.ClaimDueJobsAsync(DateTime.SpecifyKind(Now, DateTimeKind.Unspecified), 10, Lease, CancellationToken.None));
+            repository.ClaimDueJobsAsync(0, DateTime.SpecifyKind(Now, DateTimeKind.Unspecified), 10, Lease, CancellationToken.None));
     }
 
     [Theory]
@@ -124,7 +150,7 @@ public class JobRunRepositoryValidationTests
         var (repository, _) = Create();
 
         await Assert.ThrowsAsync<ConnectionRequestedException>(() =>
-            repository.ClaimDueJobsAsync(Now, batchSize, Lease, CancellationToken.None));
+            repository.ClaimDueJobsAsync(0, Now, batchSize, Lease, CancellationToken.None));
     }
 
     [Theory]
@@ -183,8 +209,80 @@ public class JobRunRepositoryValidationTests
         var (repository, factory) = Create();
 
         await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() =>
-            repository.GetPendingRunOutboxAsync(0, CancellationToken.None));
+            repository.GetPendingRunOutboxAsync(0, 0, CancellationToken.None));
 
         Assert.Equal(0, factory.OpenCalls);
+    }
+
+    [Theory]
+    [InlineData(-1)]
+    [InlineData(2)]
+    [InlineData(7)]
+    public async Task UnknownShardId_IsRejected_BeforeOpeningConnection(int shardId)
+    {
+        var (repository, factory) = Create();
+
+        await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() => repository.ClaimDueJobsAsync(shardId, Now, 10, Lease, CancellationToken.None));
+        await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() => repository.GetPendingRunOutboxAsync(shardId, 10, CancellationToken.None));
+        await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() => repository.MarkRunOutboxProcessedAsync(shardId, Guid.NewGuid(), Now, CancellationToken.None));
+
+        Assert.Equal(0, factory.OpenCalls);
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    public async Task KnownShardId_ReachesTheConnection(int shardId)
+    {
+        var (repository, _) = Create();
+
+        await Assert.ThrowsAsync<ConnectionRequestedException>(() => repository.ClaimDueJobsAsync(shardId, Now, 10, Lease, CancellationToken.None));
+        await Assert.ThrowsAsync<ConnectionRequestedException>(() => repository.GetPendingRunOutboxAsync(shardId, 10, CancellationToken.None));
+        await Assert.ThrowsAsync<ConnectionRequestedException>(() => repository.MarkRunOutboxProcessedAsync(shardId, Guid.NewGuid(), Now, CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task LocalScheduledFor_InARunKey_IsRejected_BeforeOpeningConnection()
+    {
+        var (repository, factory) = Create();
+        var key = Key(LocalTime);
+
+        await Assert.ThrowsAsync<ArgumentException>(() => repository.TryUpdateStatusAsync(key, JobRunStatus.Pending, JobRunStatus.Running, Now, null, CancellationToken.None));
+        await Assert.ThrowsAsync<ArgumentException>(() => repository.GetRunAsync(key, ReadConsistency.Strong, CancellationToken.None));
+        await Assert.ThrowsAsync<ArgumentException>(() => repository.SetServiceBusSequenceNumberAsync(key, 1, CancellationToken.None));
+
+        Assert.Equal(0, factory.OpenCalls);
+    }
+
+    [Fact]
+    public async Task LocalCreatedAt_IsRejected_BeforeOpeningConnection()
+    {
+        var (repository, factory) = Create();
+
+        await Assert.ThrowsAsync<ArgumentException>(() => repository.MarkRunOutboxProcessedAsync(0, Guid.NewGuid(), LocalTime, CancellationToken.None));
+
+        Assert.Equal(0, factory.OpenCalls);
+    }
+
+    [Fact]
+    public async Task RunKeyOperations_ReachTheConnection()
+    {
+        var (repository, factory) = Create();
+
+        await Assert.ThrowsAsync<ConnectionRequestedException>(() => repository.GetRunAsync(Key(), ReadConsistency.Eventual, CancellationToken.None));
+        await Assert.ThrowsAsync<ConnectionRequestedException>(() => repository.SetServiceBusSequenceNumberAsync(Key(), 1, CancellationToken.None));
+        await Assert.ThrowsAsync<ConnectionRequestedException>(() => repository.ReleaseLockAsync(Guid.NewGuid(), Guid.NewGuid(), CancellationToken.None));
+
+        Assert.Equal(3, factory.OpenCalls);
+    }
+
+    [Fact]
+    public async Task GetOverdueRuns_AsksEveryShard()
+    {
+        var (repository, factory) = Create();
+
+        await Assert.ThrowsAsync<ConnectionRequestedException>(() => repository.GetOverdueRunsAsync(Now, 10, CancellationToken.None));
+
+        Assert.Equal(2, factory.OpenCalls);
     }
 }

@@ -32,14 +32,15 @@ public class ClaimTests(AzureSqlFixture fixture, ITestOutputHelper output) : Int
 
         var now = Builders.SyntheticNow();
         var snapshot = await SeedAsync(Builders.DueSnapshot(now));
+        var shardId = Fixture.Shards.Resolve(snapshot.JobId).ShardId;
 
         var results = await Task.WhenAll(
-            Fixture.Runs.ClaimDueJobsAsync(now, BatchSize, Lease, Ct),
-            Fixture.Runs.ClaimDueJobsAsync(now, BatchSize, Lease, Ct));
+            Fixture.Runs.ClaimDueJobsAsync(shardId, now, BatchSize, Lease, Ct),
+            Fixture.Runs.ClaimDueJobsAsync(shardId, now, BatchSize, Lease, Ct));
 
         Assert.Single(results.SelectMany(r => r), c => c.JobId == snapshot.JobId);
         Assert.Equal(1, await PrimaryDb.ScalarAsync<JobOrchestratorDb, int>(
-            Fixture.JobOrchestratorConnections, RunCountSql, new { snapshot.JobId }, Ct));
+            Fixture.ShardFor(snapshot.JobId), RunCountSql, new { snapshot.JobId }, Ct));
     }
 
     [Fact]
@@ -62,7 +63,7 @@ public class ClaimTests(AzureSqlFixture fixture, ITestOutputHelper output) : Int
         Assert.Equal(JobStatus.Active, stored.Status);
         Assert.Equal(expectedNext, stored.NextRunAt);
 
-        var run = await Fixture.Runs.GetRunAsync(claimed.RunId, ReadConsistency.Strong, Ct);
+        var run = await Fixture.Runs.GetRunAsync(claimed.Key, ReadConsistency.Strong, Ct);
         Assert.NotNull(run);
         Assert.Equal(JobRunStatus.Pending, run.Status);
         Assert.Equal(now + Lease, run.Deadline);
@@ -104,7 +105,7 @@ public class ClaimTests(AzureSqlFixture fixture, ITestOutputHelper output) : Int
         Assert.Equal(JobStatus.Inactive, stored?.Status);
         Assert.Empty(await ClaimAsync(now.AddMinutes(10), snapshot.JobId));
         Assert.Equal(1, await PrimaryDb.ScalarAsync<JobOrchestratorDb, int>(
-            Fixture.JobOrchestratorConnections, RunCountSql, new { snapshot.JobId }, Ct));
+            Fixture.ShardFor(snapshot.JobId), RunCountSql, new { snapshot.JobId }, Ct));
 
         // Moving StartAt to a new time reactivates the job.
         var moved = snapshot with { Version = 3, Status = JobStatus.Active, NextRunAt = snapshot.NextRunAt.AddHours(1) };
@@ -124,17 +125,17 @@ public class ClaimTests(AzureSqlFixture fixture, ITestOutputHelper output) : Int
 
         var existingRunId = Ids.NewId();
         Assert.Equal(1, await PrimaryDb.ScalarAsync<JobOrchestratorDb, int>(
-            Fixture.JobOrchestratorConnections, InsertRunSql,
+            Fixture.ShardFor(existing.JobId), InsertRunSql,
             new { Id = existingRunId, existing.JobId, ScheduledFor = existing.NextRunAt, Deadline = now + Lease, CreatedAt = now }, Ct));
 
-        var claimed = await Fixture.Runs.ClaimDueJobsAsync(now, BatchSize, Lease, Ct);
+        var claimed = await ClaimAsync(now, existing.JobId, other.JobId);
 
         Assert.Single(claimed, c => c.JobId == other.JobId);
         Assert.DoesNotContain(claimed, c => c.JobId == existing.JobId);
         Assert.Equal(1, await PrimaryDb.ScalarAsync<JobOrchestratorDb, int>(
-            Fixture.JobOrchestratorConnections, RunCountSql, new { existing.JobId }, Ct));
+            Fixture.ShardFor(existing.JobId), RunCountSql, new { existing.JobId }, Ct));
         Assert.Empty(await PrimaryDb.QueryAsync<JobOrchestratorDb, RunOutboxMessage>(
-            Fixture.JobOrchestratorConnections, RunOutboxSql, new { RunId = existingRunId }, Ct));
+            Fixture.ShardFor(existing.JobId), RunOutboxSql, new { RunId = existingRunId }, Ct));
     }
 
     [Fact]
@@ -146,7 +147,7 @@ public class ClaimTests(AzureSqlFixture fixture, ITestOutputHelper output) : Int
         var snapshot = await SeedAsync(Builders.DueSnapshot(now, ConcurrencyMode.Singleton));
 
         Assert.Equal(1, await PrimaryDb.ScalarAsync<JobOrchestratorDb, int>(
-            Fixture.JobOrchestratorConnections, InsertRunSql,
+            Fixture.ShardFor(snapshot.JobId), InsertRunSql,
             new { Id = Ids.NewId(), snapshot.JobId, ScheduledFor = snapshot.NextRunAt, Deadline = now + Lease, CreatedAt = now }, Ct));
 
         Assert.Empty(await ClaimAsync(now, snapshot.JobId));
@@ -174,14 +175,14 @@ public class ClaimTests(AzureSqlFixture fixture, ITestOutputHelper output) : Int
         var locked = await Fixture.Snapshots.GetAsync(snapshot.JobId, ReadConsistency.Strong, Ct);
         Assert.Equal(first.RunId, locked?.CurrentRunId);
 
-        var run = await Fixture.Runs.GetRunAsync(second.RunId, ReadConsistency.Strong, Ct);
+        var run = await Fixture.Runs.GetRunAsync(second.Key, ReadConsistency.Strong, Ct);
         Assert.NotNull(run);
         Assert.Equal(JobRunStatus.LockFailed, run.Status);
         Assert.NotNull(run.FinishedAt);
         Assert.Contains(first.RunId.ToString(), run.ErrorSummary, StringComparison.OrdinalIgnoreCase);
 
         Assert.Empty(await PrimaryDb.QueryAsync<JobOrchestratorDb, RunOutboxMessage>(
-            Fixture.JobOrchestratorConnections, RunOutboxSql, new { second.RunId }, Ct));
+            Fixture.ShardFor(snapshot.JobId), RunOutboxSql, new { second.RunId }, Ct));
     }
 
     [Fact]
@@ -195,7 +196,7 @@ public class ClaimTests(AzureSqlFixture fixture, ITestOutputHelper output) : Int
         var claimed = Assert.Single(await ClaimAsync(now, snapshot.JobId));
 
         var message = Assert.Single(await PrimaryDb.QueryAsync<JobOrchestratorDb, RunOutboxMessage>(
-            Fixture.JobOrchestratorConnections, RunOutboxSql, new { claimed.RunId }, Ct));
+            Fixture.ShardFor(snapshot.JobId), RunOutboxSql, new { claimed.RunId }, Ct));
         Assert.Equal(RunOutboxEventType.ExecuteJob, message.EventType);
         Assert.Equal(claimed.ScheduledFor, message.ScheduledEnqueueAt);
         Assert.Null(message.ProcessedAt);
@@ -218,5 +219,17 @@ public class ClaimTests(AzureSqlFixture fixture, ITestOutputHelper output) : Int
 
     // Other due rows in the same synthetic window may be claimed too; tests look only at their own job.
     private async Task<IReadOnlyList<ClaimedRun>> ClaimAsync(DateTime now, Guid jobId) =>
-        [.. (await Fixture.Runs.ClaimDueJobsAsync(now, BatchSize, Lease, Ct)).Where(c => c.JobId == jobId)];
+        [.. (await Fixture.Runs.ClaimDueJobsAsync(Fixture.Shards.Resolve(jobId).ShardId, now, BatchSize, Lease, Ct)).Where(c => c.JobId == jobId)];
+
+    // Two jobs that may sit on different shards: claim each one's own shard and return what was claimed.
+    private async Task<IReadOnlyList<ClaimedRun>> ClaimAsync(DateTime now, params Guid[] jobIds)
+    {
+        var claimed = new List<ClaimedRun>();
+        foreach (var shardId in jobIds.Select(id => Fixture.Shards.Resolve(id).ShardId).Distinct())
+        {
+            claimed.AddRange(await Fixture.Runs.ClaimDueJobsAsync(shardId, now, BatchSize, Lease, Ct));
+        }
+
+        return claimed;
+    }
 }

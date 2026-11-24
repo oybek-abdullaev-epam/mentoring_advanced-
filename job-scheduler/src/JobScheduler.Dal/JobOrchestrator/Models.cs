@@ -39,6 +39,8 @@ public sealed record ClaimedRun
 
     // Null for OneTime jobs: nothing is scheduled after the claimed run.
     public DateTime? NextRunAt { get; init; }
+
+    public RunKey Key => new(RunId, JobId, ScheduledFor);
 }
 
 public sealed record JobRunView
@@ -53,7 +55,11 @@ public sealed record JobRunView
     public DateTime? FinishedAt { get; init; }
     public string? ErrorSummary { get; init; }
     public required DateTime CreatedAt { get; init; }
+
+    public RunKey Key => new(Id, JobId, ScheduledFor);
 }
+
+public readonly record struct RunKey(Guid RunId, Guid JobId, DateTime ScheduledFor);
 
 public sealed record RunOutboxMessage
 {
@@ -65,4 +71,7 @@ public sealed record RunOutboxMessage
     public required DateTime CreatedAt { get; init; }
     public DateTime? ProcessedAt { get; init; }
     public required int Attempts { get; init; }
+
+    // Not a column: the repository sets it so the relay knows which shard to mark the message processed on.
+    public int ShardId { get; init; }
 }

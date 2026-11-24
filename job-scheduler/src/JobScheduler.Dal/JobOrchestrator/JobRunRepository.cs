@@ -3,11 +3,13 @@ using Dapper;
 using JobScheduler.Dal.Common;
 using JobScheduler.Dal.Connections;
 using JobScheduler.Dal.Contracts;
+using JobScheduler.Dal.Sharding;
 using Microsoft.Data.SqlClient;
+using Microsoft.Extensions.Logging;
 
 namespace JobScheduler.Dal.JobOrchestrator;
 
-public sealed class JobRunRepository(ISqlConnectionFactory<JobOrchestratorDb> connectionFactory, TimeProvider timeProvider) : IJobRunRepository
+public sealed class JobRunRepository(IShardedSqlConnectionFactory connections, TimeProvider timeProvider, ILogger<JobRunRepository> logger) : IJobRunRepository
 {
     private const int MaxClaimBatchSize = 1000;
     private const int MaxHistoryTake = 500;
@@ -45,10 +47,12 @@ public sealed class JobRunRepository(ISqlConnectionFactory<JobOrchestratorDb> co
         WHERE NOT EXISTS (SELECT 1 FROM dbo.JobRun WHERE JobId = @JobId AND ScheduledFor = @ScheduledFor);
         """;
 
+    // Point lookups on JobRun carry ScheduledFor: the primary key is (Id, ScheduledFor), and without the partition
+    // column a seek has to probe every partition.
     private const string MarkLockFailedSql = """
         UPDATE dbo.JobRun
         SET Status = N'LockFailed', Deadline = NULL, FinishedAt = @UtcNow, ErrorSummary = @ErrorSummary
-        WHERE Id = @RunId;
+        WHERE Id = @RunId AND ScheduledFor = @ScheduledFor;
         """;
 
     private const string InsertRunOutboxSql = """
@@ -62,11 +66,11 @@ public sealed class JobRunRepository(ISqlConnectionFactory<JobOrchestratorDb> co
             StartedAt = CASE WHEN @Next = N'Running' THEN @UtcNow ELSE StartedAt END,
             FinishedAt = CASE WHEN @Next IN (N'Succeeded', N'Failed', N'TimedOut', N'Cancelled') THEN @UtcNow ELSE FinishedAt END,
             ErrorSummary = COALESCE(@ErrorSummary, ErrorSummary)
-        WHERE Id = @RunId AND Status = @Expected;
+        WHERE Id = @RunId AND ScheduledFor = @ScheduledFor AND Status = @Expected;
         """;
 
     private const string GetRunStatusSql = """
-        SELECT Status FROM dbo.JobRun WHERE Id = @RunId;
+        SELECT Status FROM dbo.JobRun WHERE Id = @RunId AND ScheduledFor = @ScheduledFor;
         """;
 
     private const string ReleaseLockSql = """
@@ -75,7 +79,7 @@ public sealed class JobRunRepository(ISqlConnectionFactory<JobOrchestratorDb> co
         """;
 
     private const string SetSequenceNumberSql = """
-        UPDATE dbo.JobRun SET ServiceBusSequenceNumber = @SequenceNumber WHERE Id = @RunId;
+        UPDATE dbo.JobRun SET ServiceBusSequenceNumber = @SequenceNumber WHERE Id = @RunId AND ScheduledFor = @ScheduledFor;
         """;
 
     private const string GetPendingRunOutboxSql = """
@@ -86,7 +90,7 @@ public sealed class JobRunRepository(ISqlConnectionFactory<JobOrchestratorDb> co
         """;
 
     private const string MarkRunOutboxProcessedSql = """
-        UPDATE dbo.JobRunOutbox SET ProcessedAt = @UtcNow, Attempts = Attempts + 1 WHERE Id = @Id AND ProcessedAt IS NULL;
+        UPDATE dbo.JobRunOutbox SET ProcessedAt = @UtcNow, Attempts = Attempts + 1 WHERE Id = @Id AND CreatedAt = @CreatedAt AND ProcessedAt IS NULL;
         """;
 
     private const string SelectRunSql = """
@@ -94,7 +98,7 @@ public sealed class JobRunRepository(ISqlConnectionFactory<JobOrchestratorDb> co
         FROM dbo.JobRun
         """;
 
-    private const string GetRunSql = SelectRunSql + "\nWHERE Id = @RunId;";
+    private const string GetRunSql = SelectRunSql + "\nWHERE Id = @RunId AND ScheduledFor = @ScheduledFor;";
 
     private const string GetRunHistorySql = """
         SELECT TOP (@Take) Id, JobId, ScheduledFor, Status, ServiceBusSequenceNumber, Deadline, StartedAt, FinishedAt, ErrorSummary, CreatedAt
@@ -113,51 +117,62 @@ public sealed class JobRunRepository(ISqlConnectionFactory<JobOrchestratorDb> co
 
     static JobRunRepository() => DapperConfig.EnsureConfigured();
 
-    public async Task<IReadOnlyList<ClaimedRun>> ClaimDueJobsAsync(DateTime utcNow, int batchSize, TimeSpan runLease, CancellationToken ct)
+    public async Task<IReadOnlyList<ClaimedRun>> ClaimDueJobsAsync(int shardId, DateTime utcNow, int batchSize, TimeSpan runLease, CancellationToken ct)
     {
         ArgumentOutOfRangeException.ThrowIfLessThan(batchSize, 1);
         ArgumentOutOfRangeException.ThrowIfGreaterThan(batchSize, MaxClaimBatchSize);
         ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(runLease, TimeSpan.Zero);
         DateTimeGuard.ThrowIfLocal(utcNow, nameof(utcNow));
+        RequireShard(shardId);
 
-        return await connectionFactory.ExecuteAsync<IReadOnlyList<ClaimedRun>>(DbRole.ReadWrite, async (connection, _, token) =>
+        // CreatedAt is part of the outbox primary key, so it must survive DATETIME2(3) unchanged.
+        var createdAt = PartitionKeys.TruncateToMilliseconds(utcNow);
+
+        var claimed = await connections.ForShard(shardId).ExecuteAsync<IReadOnlyList<ClaimedRun>>(DbRole.ReadWrite, async (connection, _, token) =>
         {
             await using var transaction = connection.BeginTransaction();
 
             var due = (await connection.QueryAsync<DueSnapshot>(
                 new CommandDefinition(SelectDueSql, new { BatchSize = batchSize, UtcNow = utcNow }, transaction, cancellationToken: token)).ConfigureAwait(false)).AsList();
 
-            var claimed = new List<ClaimedRun>(due.Count);
+            var runs = new List<ClaimedRun>(due.Count);
             foreach (var row in due)
             {
-                if (await ClaimAsync(connection, transaction, row, utcNow, runLease, token).ConfigureAwait(false) is { } run)
+                if (await ClaimAsync(connection, transaction, row, utcNow, createdAt, runLease, token).ConfigureAwait(false) is { } run)
                 {
-                    claimed.Add(run);
+                    runs.Add(run);
                 }
             }
 
             await transaction.CommitAsync(token).ConfigureAwait(false);
-            return claimed;
+            return runs;
         }, ct).ConfigureAwait(false);
+
+        LogClaimed(shardId, claimed, createdAt);
+        return claimed;
     }
 
-    public async Task<bool> TryUpdateStatusAsync(Guid runId, JobRunStatus expected, JobRunStatus next, DateTime utcNow, string? errorSummary, CancellationToken ct)
+    public async Task<bool> TryUpdateStatusAsync(RunKey run, JobRunStatus expected, JobRunStatus next, DateTime utcNow, string? errorSummary, CancellationToken ct)
     {
         if (!JobRunStatusTransitions.IsAllowed(expected, next))
         {
             throw new InvalidOperationException($"Run status transition {expected} -> {next} is not allowed.");
         }
 
+        DateTimeGuard.ThrowIfLocal(run.ScheduledFor, nameof(run));
+
         var parameters = new
         {
-            RunId = runId,
+            RunId = run.RunId,
+            ScheduledFor = run.ScheduledFor,
             Expected = expected.ToString(),
             Next = next.ToString(),
             UtcNow = utcNow,
             ErrorSummary = errorSummary,
         };
 
-        return await connectionFactory.ExecuteAsync(DbRole.ReadWrite, async (connection, _, token) =>
+        var route = connections.Resolve(run.JobId);
+        var updated = await connections.ForShard(route.ShardId).ExecuteAsync(DbRole.ReadWrite, async (connection, _, token) =>
         {
             var rows = await connection.ExecuteAsync(new CommandDefinition(UpdateStatusSql, parameters, cancellationToken: token)).ConfigureAwait(false);
             if (rows == 1)
@@ -167,50 +182,80 @@ public sealed class JobRunRepository(ISqlConnectionFactory<JobOrchestratorDb> co
 
             // 0 rows: someone else moved the run, or an earlier attempt of ours committed before the connection dropped.
             // This is a ReadWrite connection, so the re-read hits the primary and cannot be stale.
-            var current = await connection.QuerySingleOrDefaultAsync<string>(new CommandDefinition(GetRunStatusSql, new { RunId = runId }, cancellationToken: token)).ConfigureAwait(false);
+            var current = await connection.QuerySingleOrDefaultAsync<string>(
+                new CommandDefinition(GetRunStatusSql, new { run.RunId, run.ScheduledFor }, cancellationToken: token)).ConfigureAwait(false);
             return current == parameters.Next;
         }, ct).ConfigureAwait(false);
+
+        OrchestratorLog.Operation(logger, nameof(TryUpdateStatusAsync), route, run.JobId, PartitionKeys.JobRun(run.ScheduledFor), DbRole.ReadWrite);
+        return updated;
     }
 
     public async Task ReleaseLockAsync(Guid jobId, Guid runId, CancellationToken ct)
     {
+        var route = connections.Resolve(jobId);
+
         // 0 rows means runId no longer holds the lock (released by us, an earlier attempt, or taken over after the lease expired).
-        await connectionFactory.ExecuteAsync(DbRole.ReadWrite,
+        await connections.ForShard(route.ShardId).ExecuteAsync(DbRole.ReadWrite,
             (connection, _, token) => connection.ExecuteAsync(new CommandDefinition(ReleaseLockSql, new { JobId = jobId, RunId = runId }, cancellationToken: token)),
             ct).ConfigureAwait(false);
+
+        OrchestratorLog.Operation(logger, nameof(ReleaseLockAsync), route, jobId, PartitionKeys.None, DbRole.ReadWrite);
     }
 
-    public async Task SetServiceBusSequenceNumberAsync(Guid runId, long sequenceNumber, CancellationToken ct)
+    public async Task SetServiceBusSequenceNumberAsync(RunKey run, long sequenceNumber, CancellationToken ct)
     {
-        await connectionFactory.ExecuteAsync(DbRole.ReadWrite,
-            (connection, _, token) => connection.ExecuteAsync(new CommandDefinition(SetSequenceNumberSql, new { RunId = runId, SequenceNumber = sequenceNumber }, cancellationToken: token)),
+        DateTimeGuard.ThrowIfLocal(run.ScheduledFor, nameof(run));
+
+        var route = connections.Resolve(run.JobId);
+        await connections.ForShard(route.ShardId).ExecuteAsync(DbRole.ReadWrite,
+            (connection, _, token) => connection.ExecuteAsync(new CommandDefinition(SetSequenceNumberSql, new { run.RunId, run.ScheduledFor, SequenceNumber = sequenceNumber }, cancellationToken: token)),
             ct).ConfigureAwait(false);
+
+        OrchestratorLog.Operation(logger, nameof(SetServiceBusSequenceNumberAsync), route, run.JobId, PartitionKeys.JobRun(run.ScheduledFor), DbRole.ReadWrite);
     }
 
-    public async Task<IReadOnlyList<RunOutboxMessage>> GetPendingRunOutboxAsync(int batchSize, CancellationToken ct)
+    public async Task<IReadOnlyList<RunOutboxMessage>> GetPendingRunOutboxAsync(int shardId, int batchSize, CancellationToken ct)
     {
         ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(batchSize, 0);
+        RequireShard(shardId);
 
-        return await connectionFactory.ExecuteAsync<IReadOnlyList<RunOutboxMessage>>(DbRole.ReadWrite, async (connection, _, token) =>
+        var messages = await connections.ForShard(shardId).ExecuteAsync<IReadOnlyList<RunOutboxMessage>>(DbRole.ReadWrite, async (connection, _, token) =>
         {
             var rows = await connection.QueryAsync<RunOutboxMessage>(new CommandDefinition(GetPendingRunOutboxSql, new { BatchSize = batchSize }, cancellationToken: token)).ConfigureAwait(false);
-            return rows.AsList();
+            return rows.Select(row => row with { ShardId = shardId }).ToList();
         }, ct).ConfigureAwait(false);
+
+        OrchestratorLog.ShardOperation(logger, nameof(GetPendingRunOutboxAsync), messages.Count, shardId, OrchestratorLog.AllJobRunOutboxDays, DbRole.ReadWrite);
+        return messages;
     }
 
-    public async Task MarkRunOutboxProcessedAsync(Guid outboxId, CancellationToken ct)
+    public async Task MarkRunOutboxProcessedAsync(int shardId, Guid outboxId, DateTime createdAt, CancellationToken ct)
     {
+        DateTimeGuard.ThrowIfLocal(createdAt, nameof(createdAt));
+        RequireShard(shardId);
+
+        var key = PartitionKeys.TruncateToMilliseconds(createdAt);
         var utcNow = timeProvider.GetUtcNow().UtcDateTime;
-        await connectionFactory.ExecuteAsync(DbRole.ReadWrite,
-            (connection, _, token) => connection.ExecuteAsync(new CommandDefinition(MarkRunOutboxProcessedSql, new { Id = outboxId, UtcNow = utcNow }, cancellationToken: token)),
+        await connections.ForShard(shardId).ExecuteAsync(DbRole.ReadWrite,
+            (connection, _, token) => connection.ExecuteAsync(new CommandDefinition(MarkRunOutboxProcessedSql, new { Id = outboxId, CreatedAt = key, UtcNow = utcNow }, cancellationToken: token)),
             ct).ConfigureAwait(false);
+
+        OrchestratorLog.Operation(logger, nameof(MarkRunOutboxProcessedAsync), Guid.Empty, OrchestratorLog.NoBucket, shardId, PartitionKeys.JobRunOutbox(key), DbRole.ReadWrite);
     }
 
-    public async Task<JobRunView?> GetRunAsync(Guid runId, ReadConsistency consistency = ReadConsistency.Eventual, CancellationToken ct = default)
+    public async Task<JobRunView?> GetRunAsync(RunKey run, ReadConsistency consistency = ReadConsistency.Eventual, CancellationToken ct = default)
     {
-        return await connectionFactory.ExecuteAsync(consistency.ToRole(),
-            (connection, _, token) => connection.QuerySingleOrDefaultAsync<JobRunView>(new CommandDefinition(GetRunSql, new { RunId = runId }, cancellationToken: token)),
+        DateTimeGuard.ThrowIfLocal(run.ScheduledFor, nameof(run));
+
+        var route = connections.Resolve(run.JobId);
+        var role = consistency.ToRole();
+        var view = await connections.ForShard(route.ShardId).ExecuteAsync(role,
+            (connection, _, token) => connection.QuerySingleOrDefaultAsync<JobRunView>(new CommandDefinition(GetRunSql, new { run.RunId, run.ScheduledFor }, cancellationToken: token)),
             ct).ConfigureAwait(false);
+
+        OrchestratorLog.Operation(logger, nameof(GetRunAsync), route, run.JobId, PartitionKeys.JobRun(run.ScheduledFor), role);
+        return view;
     }
 
     public async Task<IReadOnlyList<JobRunView>> GetRunHistoryAsync(Guid jobId, int take, CancellationToken ct)
@@ -218,11 +263,15 @@ public sealed class JobRunRepository(ISqlConnectionFactory<JobOrchestratorDb> co
         ArgumentOutOfRangeException.ThrowIfLessThan(take, 1);
         ArgumentOutOfRangeException.ThrowIfGreaterThan(take, MaxHistoryTake);
 
-        return await connectionFactory.ExecuteAsync<IReadOnlyList<JobRunView>>(DbRole.Reporting, async (connection, _, token) =>
+        var route = connections.Resolve(jobId);
+        var history = await connections.ForShard(route.ShardId).ExecuteAsync<IReadOnlyList<JobRunView>>(DbRole.Reporting, async (connection, _, token) =>
         {
             var rows = await connection.QueryAsync<JobRunView>(new CommandDefinition(GetRunHistorySql, new { JobId = jobId, Take = take }, cancellationToken: token)).ConfigureAwait(false);
             return rows.AsList();
         }, ct).ConfigureAwait(false);
+
+        OrchestratorLog.Operation(logger, nameof(GetRunHistoryAsync), route, jobId, OrchestratorLog.AllJobRunDays, DbRole.Reporting);
+        return history;
     }
 
     public async Task<IReadOnlyList<JobRunView>> GetOverdueRunsAsync(DateTime utcNow, int limit, CancellationToken ct)
@@ -230,11 +279,51 @@ public sealed class JobRunRepository(ISqlConnectionFactory<JobOrchestratorDb> co
         ArgumentOutOfRangeException.ThrowIfLessThan(limit, 1);
         ArgumentOutOfRangeException.ThrowIfGreaterThan(limit, MaxOverdueLimit);
 
-        return await connectionFactory.ExecuteAsync<IReadOnlyList<JobRunView>>(DbRole.ReadOnly, async (connection, _, token) =>
+        return await OverdueFanOut.RunAsync(
+            connections.Map.ShardIds,
+            limit,
+            async (shardId, token) =>
+            {
+                var rows = await connections.ForShard(shardId).ExecuteAsync<IReadOnlyList<JobRunView>>(DbRole.ReadOnly, async (connection, _, attemptToken) =>
+                {
+                    var found = await connection.QueryAsync<JobRunView>(new CommandDefinition(GetOverdueRunsSql, new { Limit = limit, UtcNow = utcNow }, cancellationToken: attemptToken)).ConfigureAwait(false);
+                    return found.AsList();
+                }, token).ConfigureAwait(false);
+
+                OrchestratorLog.ShardOperation(logger, nameof(GetOverdueRunsAsync), rows.Count, shardId, OrchestratorLog.AllJobRunDays, DbRole.ReadOnly);
+                return rows;
+            },
+            (shardId, exception) => OrchestratorLog.OverdueShardFailed(logger, shardId, exception),
+            ct).ConfigureAwait(false);
+    }
+
+    private void RequireShard(int shardId)
+    {
+        if (!connections.Map.ShardIds.Contains(shardId))
         {
-            var rows = await connection.QueryAsync<JobRunView>(new CommandDefinition(GetOverdueRunsSql, new { Limit = limit, UtcNow = utcNow }, cancellationToken: token)).ConfigureAwait(false);
-            return rows.AsList();
-        }, ct).ConfigureAwait(false);
+            throw new ArgumentOutOfRangeException(nameof(shardId), shardId, "Unknown shard id.");
+        }
+    }
+
+    // One line per claimed run. A LockFailed run has no outbox row, so it only touches a JobRun partition.
+    private void LogClaimed(int shardId, IReadOnlyList<ClaimedRun> claimed, DateTime createdAt)
+    {
+        foreach (var run in claimed)
+        {
+            var route = connections.Resolve(run.JobId);
+            if (route.ShardId != shardId)
+            {
+                OrchestratorLog.MisplacedClaim(logger, run.JobId, route.Bucket, route.ShardId, shardId);
+            }
+
+            if (logger.IsEnabled(LogLevel.Debug))
+            {
+                var partition = run.Status == JobRunStatus.Pending
+                    ? $"{PartitionKeys.JobRun(run.ScheduledFor)},{PartitionKeys.JobRunOutbox(createdAt)}"
+                    : PartitionKeys.JobRun(run.ScheduledFor);
+                OrchestratorLog.Operation(logger, nameof(ClaimDueJobsAsync), run.JobId, route.Bucket, shardId, partition, DbRole.ReadWrite);
+            }
+        }
     }
 
     // Claims one locked snapshot row: advance (or deactivate) its schedule, record the run as Pending, then take the
@@ -242,7 +331,7 @@ public sealed class JobRunRepository(ISqlConnectionFactory<JobOrchestratorDb> co
     // The lock is taken only after the run exists, so a run skipped as already claimed never leaves a lock behind.
     // Returns null when a run for this window already exists: one bad row must not fail the whole batch.
     private static async Task<ClaimedRun?> ClaimAsync(
-        SqlConnection connection, SqlTransaction transaction, DueSnapshot row, DateTime utcNow, TimeSpan runLease, CancellationToken ct)
+        SqlConnection connection, SqlTransaction transaction, DueSnapshot row, DateTime utcNow, DateTime createdAt, TimeSpan runLease, CancellationToken ct)
     {
         var runId = Ids.NewId();
         var scheduledFor = row.NextRunAt;
@@ -271,7 +360,7 @@ public sealed class JobRunRepository(ISqlConnectionFactory<JobOrchestratorDb> co
             row.JobId,
             ScheduledFor = scheduledFor,
             Deadline = deadline,
-            CreatedAt = utcNow,
+            CreatedAt = createdAt,
         }, ct).ConfigureAwait(false);
 
         if (inserted == 0)
@@ -289,6 +378,7 @@ public sealed class JobRunRepository(ISqlConnectionFactory<JobOrchestratorDb> co
                 await Execute(connection, transaction, MarkLockFailedSql, new
                 {
                     RunId = runId,
+                    ScheduledFor = scheduledFor,
                     UtcNow = utcNow,
                     ErrorSummary = $"Singleton lock held by run {row.CurrentRunId}",
                 }, ct).ConfigureAwait(false);
@@ -315,7 +405,7 @@ public sealed class JobRunRepository(ISqlConnectionFactory<JobOrchestratorDb> co
                 EventType = RunOutboxEventType.ExecuteJob.ToString(),
                 Payload = JsonSerializer.Serialize(payload, Json.Default),
                 ScheduledEnqueueAt = scheduledFor,
-                CreatedAt = utcNow,
+                CreatedAt = createdAt,
             }, ct).ConfigureAwait(false);
         }
 

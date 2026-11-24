@@ -66,9 +66,10 @@ public sealed class TestDataCleaner(AzureSqlFixture fixture)
             await DeleteAsync(fixture.JobDetailsConnections, DeleteJobDetailsSql, jobDetailsIds);
         }
 
-        if (orchestratorIds.Length > 0)
+        // Each job's rows live only on its own shard.
+        foreach (var byShard in orchestratorIds.GroupBy(id => fixture.Shards.Resolve(id).ShardId))
         {
-            await DeleteAsync(fixture.JobOrchestratorConnections, DeleteOrchestratorSql, orchestratorIds);
+            await DeleteAsync(fixture.Shards.ForShard(byShard.Key), DeleteOrchestratorSql, [.. byShard]);
         }
     }
 

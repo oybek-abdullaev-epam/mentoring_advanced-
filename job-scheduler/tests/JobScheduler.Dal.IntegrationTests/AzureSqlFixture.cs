@@ -2,8 +2,10 @@ using JobScheduler.Dal.Connections;
 using JobScheduler.Dal.DependencyInjection;
 using JobScheduler.Dal.JobDetails;
 using JobScheduler.Dal.JobOrchestrator;
+using JobScheduler.Dal.Sharding;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 
 [assembly: AssemblyFixture(typeof(JobScheduler.Dal.IntegrationTests.AzureSqlFixture))]
 
@@ -15,14 +17,23 @@ public sealed class AzureSqlFixture : IAsyncLifetime
 
     private ServiceProvider? _services;
 
-    // Both primaries are required: a half-configured setup would fail in the router instead of skipping.
+    // Both databases are required: a half-configured setup would fail in the router instead of skipping.
     public bool NotConfigured { get; private set; } = true;
 
+    // True when shard 0 has a named reporting replica.
     public bool HasReportingDatabase { get; private set; }
+
+    public TestOutputLoggerProvider Logs { get; } = new();
+
+    public int ShardCount => Shards.Map.ShardIds.Count;
+
+    public bool HasTwoShards => ShardCount >= 2;
 
     public ISqlConnectionFactory<JobDetailsDb> JobDetailsConnections => Required<ISqlConnectionFactory<JobDetailsDb>>();
 
-    public ISqlConnectionFactory<JobOrchestratorDb> JobOrchestratorConnections => Required<ISqlConnectionFactory<JobOrchestratorDb>>();
+    public IShardedSqlConnectionFactory Shards => Required<IShardedSqlConnectionFactory>();
+
+    public ISqlConnectionFactory<JobOrchestratorDb> ShardFor(Guid jobId) => Shards.ForShard(Shards.Resolve(jobId).ShardId);
 
     public IJobRepository Jobs => Required<IJobRepository>();
 
@@ -40,19 +51,22 @@ public sealed class AzureSqlFixture : IAsyncLifetime
         string? Value(string key) => configuration[$"JobSchedulerDal:{key}"];
 
         NotConfigured = string.IsNullOrWhiteSpace(Value("JobDetails:ConnectionString"))
-            || string.IsNullOrWhiteSpace(Value("JobOrchestrator:ConnectionString"));
+            || (string.IsNullOrWhiteSpace(Value("JobOrchestratorShards:0:ConnectionString"))
+                && string.IsNullOrWhiteSpace(Value("JobOrchestrator:ConnectionString")));
         if (NotConfigured)
         {
             return ValueTask.CompletedTask;
         }
 
-        HasReportingDatabase = !string.IsNullOrWhiteSpace(Value("JobOrchestrator:ReportingDatabase"));
-
         // Building the provider opens no connection: factories connect lazily in OpenAsync.
         _services = new ServiceCollection()
-            .AddLogging()
+            .AddLogging(logging => logging.SetMinimumLevel(LogLevel.Debug).AddProvider(Logs))
             .AddJobSchedulerDal(configuration)
             .BuildServiceProvider();
+
+        // Resolving the factory validates the shard map, so a bad configuration fails here instead of skipping tests.
+        var map = Shards.Map;
+        HasReportingDatabase = map.ShardIds.Contains(0) && !string.IsNullOrWhiteSpace(map.GetOptions(0).ReportingDatabase);
         return ValueTask.CompletedTask;
     }
 

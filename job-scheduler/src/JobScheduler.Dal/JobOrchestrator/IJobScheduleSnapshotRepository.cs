@@ -2,6 +2,7 @@ using JobScheduler.Dal.Connections;
 
 namespace JobScheduler.Dal.JobOrchestrator;
 
+// Both operations go to the shard that owns the JobId.
 public interface IJobScheduleSnapshotRepository
 {
     // Version-guarded: a snapshot older than or equal to the stored one is ignored, so out-of-order or

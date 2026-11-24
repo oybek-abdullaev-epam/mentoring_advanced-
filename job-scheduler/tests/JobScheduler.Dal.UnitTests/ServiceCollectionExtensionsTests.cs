@@ -2,6 +2,8 @@ using Azure.Core;
 using JobScheduler.Dal.Connections;
 using JobScheduler.Dal.DependencyInjection;
 using JobScheduler.Dal.JobDetails;
+using JobScheduler.Dal.JobOrchestrator;
+using JobScheduler.Dal.Sharding;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Options;
@@ -77,17 +79,108 @@ public class ServiceCollectionExtensionsTests
         Assert.Equal(TimeSpan.FromSeconds(3), retry.MaxDelay);
     }
 
+    private static IConfiguration ShardedConfig(bool withLegacyKey = false)
+    {
+        var values = new Dictionary<string, string?>
+        {
+            ["JobSchedulerDal:JobDetails:ConnectionString"] = "Server=tcp:sql-x-eus.database.windows.net,1433;Database=job-details;Encrypt=True;",
+            ["JobSchedulerDal:JobOrchestratorShards:0:ShardId"] = "0",
+            ["JobSchedulerDal:JobOrchestratorShards:0:ConnectionString"] = "Server=tcp:sql-x-eus.database.windows.net,1433;Database=job-orchestrator;Encrypt=True;",
+            ["JobSchedulerDal:JobOrchestratorShards:0:ReportingDatabase"] = "job-orchestrator-reporting",
+            ["JobSchedulerDal:JobOrchestratorShards:0:FirstBucket"] = "0",
+            ["JobSchedulerDal:JobOrchestratorShards:0:LastBucket"] = "31",
+            ["JobSchedulerDal:JobOrchestratorShards:1:ShardId"] = "1",
+            ["JobSchedulerDal:JobOrchestratorShards:1:ConnectionString"] = "Server=tcp:sql-x-eus.database.windows.net,1433;Database=job-orchestrator-shard-1;Encrypt=True;",
+            ["JobSchedulerDal:JobOrchestratorShards:1:FirstBucket"] = "32",
+            ["JobSchedulerDal:JobOrchestratorShards:1:LastBucket"] = "63",
+        };
+
+        if (withLegacyKey)
+        {
+            values["JobSchedulerDal:JobOrchestrator:ConnectionString"] = "Server=tcp:sql-x-eus.database.windows.net,1433;Database=job-orchestrator;Encrypt=True;";
+        }
+
+        return new ConfigurationBuilder().AddInMemoryCollection(values).Build();
+    }
+
     [Fact]
     public void ResolvesBothFactoriesWithoutOpeningAConnection()
     {
         using var provider = new ServiceCollection().AddLogging().AddJobSchedulerDal(Config()).BuildServiceProvider();
 
         var details = provider.GetRequiredService<ISqlConnectionFactory<JobDetailsDb>>();
-        var orchestrator = provider.GetRequiredService<ISqlConnectionFactory<JobOrchestratorDb>>();
+        var sharded = provider.GetRequiredService<IShardedSqlConnectionFactory>();
 
         Assert.IsType<SqlConnectionFactory<JobDetailsDb>>(details);
-        Assert.IsType<SqlConnectionFactory<JobOrchestratorDb>>(orchestrator);
+        Assert.IsType<ShardedSqlConnectionFactory>(sharded);
+        Assert.IsType<SqlConnectionFactory<JobOrchestratorDb>>(sharded.ForShard(0));
         Assert.Same(details, provider.GetRequiredService<ISqlConnectionFactory<JobDetailsDb>>());
+        Assert.Same(sharded, provider.GetRequiredService<IShardedSqlConnectionFactory>());
+        Assert.Same(sharded.ForShard(0), sharded.ForShard(0));
+    }
+
+    [Fact]
+    public void OrchestratorFactory_IsOnlyReachableThroughTheShardedFactory()
+    {
+        using var provider = new ServiceCollection().AddLogging().AddJobSchedulerDal(Config()).BuildServiceProvider();
+
+        Assert.Null(provider.GetService<ISqlConnectionFactory<JobOrchestratorDb>>());
+    }
+
+    [Fact]
+    public void LegacyOrchestratorKey_BecomesOneShardCoveringEveryBucket()
+    {
+        using var provider = new ServiceCollection().AddLogging().AddJobSchedulerDal(Config()).BuildServiceProvider();
+
+        var sharded = provider.GetRequiredService<IShardedSqlConnectionFactory>();
+
+        Assert.Equal([0], sharded.Map.ShardIds);
+        Assert.Equal(new ShardRoute(Bucket: 63, ShardId: 0), sharded.Resolve(Guid.Parse("20000000-0000-0000-0000-00000000003F")));
+        Assert.Equal("job-orchestrator-reporting", sharded.Map.GetOptions(0).ReportingDatabase);
+    }
+
+    [Fact]
+    public void ShardsKeys_BindAndRouteByBucket()
+    {
+        using var provider = new ServiceCollection().AddLogging().AddJobSchedulerDal(ShardedConfig()).BuildServiceProvider();
+
+        var sharded = provider.GetRequiredService<IShardedSqlConnectionFactory>();
+
+        Assert.Equal([0, 1], sharded.Map.ShardIds);
+        Assert.Equal(new ShardRoute(Bucket: 2, ShardId: 0), sharded.Resolve(Guid.Parse("20000000-0000-0000-0000-000000000002")));
+        Assert.Equal(new ShardRoute(Bucket: 32, ShardId: 1), sharded.Resolve(Guid.Parse("20000000-0000-0000-0000-000000000020")));
+        Assert.Contains("Database=job-orchestrator-shard-1", sharded.Map.GetOptions(1).ConnectionString);
+        Assert.NotSame(sharded.ForShard(0), sharded.ForShard(1));
+    }
+
+    [Fact]
+    public void ForShard_UnknownId_Throws()
+    {
+        using var provider = new ServiceCollection().AddLogging().AddJobSchedulerDal(ShardedConfig()).BuildServiceProvider();
+
+        var sharded = provider.GetRequiredService<IShardedSqlConnectionFactory>();
+
+        Assert.Throws<ArgumentOutOfRangeException>(() => sharded.ForShard(99));
+    }
+
+    [Fact]
+    public void LegacyAndShardsKeysTogether_FailWhenTheFactoryIsResolved()
+    {
+        using var provider = new ServiceCollection().AddLogging().AddJobSchedulerDal(ShardedConfig(withLegacyKey: true)).BuildServiceProvider();
+
+        var ex = Assert.Throws<InvalidOperationException>(() => provider.GetRequiredService<IShardedSqlConnectionFactory>());
+
+        Assert.Contains("JobOrchestratorShards", ex.Message);
+        Assert.Contains("JobOrchestrator:ConnectionString", ex.Message);
+    }
+
+    [Fact]
+    public void ResolvesOrchestratorRepositoriesOnTopOfTheShardedFactory()
+    {
+        using var provider = new ServiceCollection().AddLogging().AddJobSchedulerDal(Config()).BuildServiceProvider();
+
+        Assert.IsType<JobRunRepository>(provider.GetRequiredService<IJobRunRepository>());
+        Assert.IsType<JobScheduleSnapshotRepository>(provider.GetRequiredService<IJobScheduleSnapshotRepository>());
     }
 
     [Fact]

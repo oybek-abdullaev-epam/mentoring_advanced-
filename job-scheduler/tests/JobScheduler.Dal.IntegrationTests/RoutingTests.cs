@@ -36,10 +36,13 @@ public class RoutingTests(AzureSqlFixture fixture, ITestOutputHelper output)
     {
         Assert.SkipWhen(fixture.NotConfigured, AzureSqlFixture.NotConfiguredMessage);
 
-        var probe = await ProbeAsync(fixture.JobOrchestratorConnections, DbRole.ReadWrite);
+        foreach (var shardId in fixture.Shards.Map.ShardIds)
+        {
+            var probe = await ProbeAsync(fixture.Shards.ForShard(shardId), DbRole.ReadWrite);
 
-        Assert.Equal("job-orchestrator", probe.Database);
-        Assert.Equal("READ_WRITE", probe.Updateability);
+            Assert.Equal(DatabaseOf(shardId), probe.Database);
+            Assert.Equal("READ_WRITE", probe.Updateability);
+        }
     }
 
     [Fact]
@@ -58,22 +61,47 @@ public class RoutingTests(AzureSqlFixture fixture, ITestOutputHelper output)
     {
         Assert.SkipWhen(fixture.NotConfigured, AzureSqlFixture.NotConfiguredMessage);
 
-        var replica = await ProbeAsync(fixture.JobOrchestratorConnections, DbRole.ReadOnly);
+        foreach (var shardId in fixture.Shards.Map.ShardIds)
+        {
+            var replica = await ProbeAsync(fixture.Shards.ForShard(shardId), DbRole.ReadOnly);
 
-        Assert.Equal("job-orchestrator", replica.Database);
-        Assert.Equal("READ_ONLY", replica.Updateability);
+            Assert.Equal(DatabaseOf(shardId), replica.Database);
+            Assert.Equal("READ_ONLY", replica.Updateability);
+        }
     }
 
     [Fact]
     public async Task Routing_Reporting_HitsNamedReplica()
     {
         Assert.SkipWhen(fixture.NotConfigured, AzureSqlFixture.NotConfiguredMessage);
-        Assert.SkipUnless(fixture.HasReportingDatabase, "JobSchedulerDal:JobOrchestrator:ReportingDatabase is not configured");
+        Assert.SkipUnless(fixture.HasReportingDatabase, "JobOrchestratorShards:0:ReportingDatabase (or the legacy JobOrchestrator:ReportingDatabase) is not configured");
 
-        var named = await ProbeAsync(fixture.JobOrchestratorConnections, DbRole.Reporting);
+        foreach (var shardId in ShardsWithReportingDatabase())
+        {
+            var named = await ProbeAsync(fixture.Shards.ForShard(shardId), DbRole.Reporting);
 
-        Assert.Equal("job-orchestrator-reporting", named.Database);
-        Assert.Equal("READ_ONLY", named.Updateability);
+            Assert.Equal(fixture.Shards.Map.GetOptions(shardId).ReportingDatabase, named.Database);
+            Assert.Equal("READ_ONLY", named.Updateability);
+        }
+    }
+
+    [Fact]
+    public async Task Routing_Reporting_FallsBackToReadOnlyReplica_JobOrchestrator()
+    {
+        Assert.SkipWhen(fixture.NotConfigured, AzureSqlFixture.NotConfiguredMessage);
+        var shardIds = fixture.Shards.Map.ShardIds.Except(ShardsWithReportingDatabase()).ToList();
+        Assert.SkipWhen(shardIds.Count == 0, "Every shard has a named reporting replica, so there is no fallback to check");
+
+        foreach (var shardId in shardIds)
+        {
+            var probe = await ProbeAsync(fixture.Shards.ForShard(shardId), DbRole.Reporting);
+
+            Assert.Equal(DatabaseOf(shardId), probe.Database);
+            Assert.Equal("READ_ONLY", probe.Updateability);
+            Assert.Contains(fixture.Logs.ForCurrentTest(), entry =>
+                entry.EventId.Id == 1001
+                && entry.Message.Contains($"Opened JobOrchestrator/shard-{shardId} connection: requested=Reporting effective=ReadOnly", StringComparison.Ordinal));
+        }
     }
 
     [Fact]
@@ -100,17 +128,29 @@ public class RoutingTests(AzureSqlFixture fixture, ITestOutputHelper output)
     {
         Assert.SkipWhen(fixture.NotConfigured, AzureSqlFixture.NotConfiguredMessage);
 
-        await AssertWriteRejectedAsync(fixture.JobOrchestratorConnections, DbRole.ReadOnly, ReplicaWriteOrchestratorSql);
+        foreach (var shardId in fixture.Shards.Map.ShardIds)
+        {
+            await AssertWriteRejectedAsync(fixture.Shards.ForShard(shardId), DbRole.ReadOnly, ReplicaWriteOrchestratorSql);
+        }
     }
 
     [Fact]
     public async Task Replica_RejectsWrites_NamedReplica()
     {
         Assert.SkipWhen(fixture.NotConfigured, AzureSqlFixture.NotConfiguredMessage);
-        Assert.SkipUnless(fixture.HasReportingDatabase, "JobSchedulerDal:JobOrchestrator:ReportingDatabase is not configured");
+        Assert.SkipUnless(fixture.HasReportingDatabase, "JobOrchestratorShards:0:ReportingDatabase (or the legacy JobOrchestrator:ReportingDatabase) is not configured");
 
-        await AssertWriteRejectedAsync(fixture.JobOrchestratorConnections, DbRole.Reporting, ReplicaWriteOrchestratorSql);
+        foreach (var shardId in ShardsWithReportingDatabase())
+        {
+            await AssertWriteRejectedAsync(fixture.Shards.ForShard(shardId), DbRole.Reporting, ReplicaWriteOrchestratorSql);
+        }
     }
+
+    private string DatabaseOf(int shardId) =>
+        new SqlConnectionStringBuilder(fixture.Shards.Map.GetOptions(shardId).ConnectionString).InitialCatalog;
+
+    private List<int> ShardsWithReportingDatabase() =>
+        [.. fixture.Shards.Map.ShardIds.Where(id => !string.IsNullOrWhiteSpace(fixture.Shards.Map.GetOptions(id).ReportingDatabase))];
 
     private async Task<RoutingProbe> ProbeAsync<TDb>(ISqlConnectionFactory<TDb> factory, DbRole role) where TDb : IDatabaseMarker
     {

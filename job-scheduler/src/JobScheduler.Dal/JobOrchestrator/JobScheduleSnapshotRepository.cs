@@ -1,11 +1,13 @@
 using Dapper;
 using JobScheduler.Dal.Common;
 using JobScheduler.Dal.Connections;
+using JobScheduler.Dal.Sharding;
 using Microsoft.Data.SqlClient;
+using Microsoft.Extensions.Logging;
 
 namespace JobScheduler.Dal.JobOrchestrator;
 
-public sealed class JobScheduleSnapshotRepository(ISqlConnectionFactory<JobOrchestratorDb> connectionFactory) : IJobScheduleSnapshotRepository
+public sealed class JobScheduleSnapshotRepository(IShardedSqlConnectionFactory connections, ILogger<JobScheduleSnapshotRepository> logger) : IJobScheduleSnapshotRepository
 {
     // A one-time job that already fired at this StartAt stays Inactive, otherwise the claim would hit
     // UQ_JobRun_JobId_ScheduledFor. Moving StartAt to a new time still reactivates it. Only an Active status is
@@ -61,8 +63,10 @@ public sealed class JobScheduleSnapshotRepository(ISqlConnectionFactory<JobOrche
             snapshot.CreatedAt,
         };
 
+        var route = connections.Resolve(snapshot.JobId);
+
         // The version guard makes a retry safe: if an earlier attempt committed, this one reports IgnoredStale ("already applied").
-        return await connectionFactory.ExecuteAsync(DbRole.ReadWrite, async (connection, _, token) =>
+        var result = await connections.ForShard(route.ShardId).ExecuteAsync(DbRole.ReadWrite, async (connection, _, token) =>
         {
             if (await UpdateIfNewerAsync(connection, parameters, token).ConfigureAwait(false) == 1)
             {
@@ -81,13 +85,21 @@ public sealed class JobScheduleSnapshotRepository(ISqlConnectionFactory<JobOrche
                     : SnapshotUpsertResult.IgnoredStale;
             }
         }, ct).ConfigureAwait(false);
+
+        OrchestratorLog.Operation(logger, nameof(UpsertAsync), route, snapshot.JobId, PartitionKeys.None, DbRole.ReadWrite);
+        return result;
     }
 
     public async Task<JobScheduleSnapshot?> GetAsync(Guid jobId, ReadConsistency consistency = ReadConsistency.Eventual, CancellationToken ct = default)
     {
-        return await connectionFactory.ExecuteAsync(consistency.ToRole(),
+        var route = connections.Resolve(jobId);
+        var role = consistency.ToRole();
+        var snapshot = await connections.ForShard(route.ShardId).ExecuteAsync(role,
             (connection, _, token) => connection.QuerySingleOrDefaultAsync<JobScheduleSnapshot>(new CommandDefinition(GetSql, new { JobId = jobId }, cancellationToken: token)),
             ct).ConfigureAwait(false);
+
+        OrchestratorLog.Operation(logger, nameof(GetAsync), route, jobId, PartitionKeys.None, role);
+        return snapshot;
     }
 
     private static Task<int> UpdateIfNewerAsync(SqlConnection connection, object parameters, CancellationToken ct) =>

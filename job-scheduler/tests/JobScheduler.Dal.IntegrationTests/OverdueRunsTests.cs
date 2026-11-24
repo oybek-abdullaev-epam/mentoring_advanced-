@@ -17,12 +17,12 @@ public class OverdueRunsTests(AzureSqlFixture fixture, ITestOutputHelper output)
         var now = Builders.SyntheticNow();
         var stuck = await ClaimAsync(now);
         var finished = await ClaimAsync(now);
-        Assert.True(await Fixture.Runs.TryUpdateStatusAsync(finished.RunId, JobRunStatus.Pending, JobRunStatus.Running, now.AddSeconds(1), null, Ct));
-        Assert.True(await Fixture.Runs.TryUpdateStatusAsync(finished.RunId, JobRunStatus.Running, JobRunStatus.Succeeded, now.AddSeconds(2), null, Ct));
+        Assert.True(await Fixture.Runs.TryUpdateStatusAsync(finished.Key, JobRunStatus.Pending, JobRunStatus.Running, now.AddSeconds(1), null, Ct));
+        Assert.True(await Fixture.Runs.TryUpdateStatusAsync(finished.Key, JobRunStatus.Running, JobRunStatus.Succeeded, now.AddSeconds(2), null, Ct));
 
         // The replica applies the log in order, so once the last write (Succeeded) is visible, the claims are too.
         var (_, elapsed) = await Polling.UntilAsync(
-            () => Fixture.Runs.GetRunAsync(finished.RunId, ReadConsistency.Eventual, Ct),
+            () => Fixture.Runs.GetRunAsync(finished.Key, ReadConsistency.Eventual, Ct),
             run => run?.Status == JobRunStatus.Succeeded,
             Ct);
         Output.WriteLine($"HA replica lag observed (job-orchestrator): {elapsed.TotalMilliseconds:F0} ms");
@@ -60,7 +60,7 @@ public class OverdueRunsTests(AzureSqlFixture fixture, ITestOutputHelper output)
         Cleaner.TrackSnapshot(snapshot.JobId);
         await Fixture.Snapshots.UpsertAsync(snapshot, Ct);
 
-        var claimed = await Fixture.Runs.ClaimDueJobsAsync(now, 100, Lease, Ct);
+        var claimed = await Fixture.Runs.ClaimDueJobsAsync(Fixture.Shards.Resolve(snapshot.JobId).ShardId, now, 100, Lease, Ct);
         var run = Assert.Single(claimed, c => c.JobId == snapshot.JobId);
         Assert.Equal(JobRunStatus.Pending, run.Status);
         return run;

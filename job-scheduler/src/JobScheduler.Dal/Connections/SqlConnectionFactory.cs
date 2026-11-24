@@ -6,31 +6,53 @@ using Polly;
 
 namespace JobScheduler.Dal.Connections;
 
-public sealed partial class SqlConnectionFactory<TDatabase>(
-    IOptions<JobSchedulerDalOptions> options,
-    AzureSqlTokenProvider tokenProvider,
-    TimeProvider timeProvider,
-    ILogger<SqlConnectionFactory<TDatabase>> logger) : ISqlConnectionFactory<TDatabase>
+public sealed partial class SqlConnectionFactory<TDatabase> : ISqlConnectionFactory<TDatabase>
     where TDatabase : IDatabaseMarker
 {
-    private readonly DatabaseOptions _options = SelectOptions(options.Value);
+    private readonly DatabaseOptions _options;
+    private readonly string _label;
+    private readonly ILogger _logger;
 
     // One delegate instance for the lifetime of the factory keeps the connection-pool key stable.
-    private readonly Func<SqlAuthenticationParameters, CancellationToken, Task<SqlAuthenticationToken>> _tokenCallback =
-        tokenProvider.GetTokenAsync;
+    private readonly Func<SqlAuthenticationParameters, CancellationToken, Task<SqlAuthenticationToken>> _tokenCallback;
 
     // One pipeline per role so the retry warning can name the role without per-call allocations.
-    private readonly Dictionary<DbRole, ResiliencePipeline> _pipelines = Enum.GetValues<DbRole>().ToDictionary(
-        role => role,
-        role => SqlRetryPipeline.Create(
-            options.Value.Retry,
-            TransientSqlErrors.IsTransient,
-            timeProvider,
-            (ex, attempt, delay) => LogRetry(logger, TransientSqlErrors.FirstTransientNumber(ex), TDatabase.Name, role, attempt, options.Value.Retry.MaxAttempts, delay)));
+    private readonly Dictionary<DbRole, ResiliencePipeline> _pipelines;
+
+    public SqlConnectionFactory(
+        IOptions<JobSchedulerDalOptions> options,
+        AzureSqlTokenProvider tokenProvider,
+        TimeProvider timeProvider,
+        ILogger<SqlConnectionFactory<TDatabase>> logger)
+        : this(SelectOptions(options.Value), TDatabase.Name, options.Value.Retry, tokenProvider, timeProvider, logger)
+    {
+    }
+
+    // The orchestrator has one factory per shard, so the connection target and the log label are passed in
+    // instead of being derived from the marker type.
+    internal SqlConnectionFactory(
+        DatabaseOptions options,
+        string label,
+        SqlRetryOptions retry,
+        AzureSqlTokenProvider tokenProvider,
+        TimeProvider timeProvider,
+        ILogger logger)
+    {
+        _options = options;
+        _label = label;
+        _logger = logger;
+        _tokenCallback = tokenProvider.GetTokenAsync;
+        _pipelines = Enum.GetValues<DbRole>().ToDictionary(
+            role => role,
+            role => SqlRetryPipeline.Create(
+                retry,
+                TransientSqlErrors.IsTransient,
+                timeProvider,
+                (ex, attempt, delay) => LogRetry(logger, TransientSqlErrors.FirstTransientNumber(ex), label, role, attempt, retry.MaxAttempts, delay)));
+    }
 
     private static DatabaseOptions SelectOptions(JobSchedulerDalOptions all) =>
         TDatabase.Name == JobDetailsDb.Name ? all.JobDetails
-        : TDatabase.Name == JobOrchestratorDb.Name ? all.JobOrchestrator
         : throw new InvalidOperationException($"Unknown database marker '{TDatabase.Name}'.");
 
     public async Task<SqlConnection> OpenAsync(DbRole role, CancellationToken ct = default)
@@ -54,7 +76,7 @@ public sealed partial class SqlConnectionFactory<TDatabase>(
             throw;
         }
 
-        LogOpened(logger, TDatabase.Name, route.RequestedRole, route.EffectiveRole, route.Intent, route.DataSource, route.Database);
+        LogOpened(_logger, _label, route.RequestedRole, route.EffectiveRole, route.Intent, route.DataSource, route.Database);
         return connection;
     }
 

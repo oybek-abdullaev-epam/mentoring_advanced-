@@ -1,5 +1,6 @@
 using JobScheduler.Dal.Common;
 using JobScheduler.Dal.Connections;
+using JobScheduler.Dal.Sharding;
 using Microsoft.Data.SqlClient;
 
 namespace JobScheduler.Dal.IntegrationTests;
@@ -29,4 +30,15 @@ public sealed class CommitThenFailConnectionFactory<TDatabase>(ISqlConnectionFac
             return attempt == 1 ? throw new SimulatedTransientException() : result;
         }, ct);
     }
+}
+
+// Wraps every shard's factory, so a repository built on it meets the same ambiguous commit on any shard.
+public sealed class CommitThenFailShardedConnectionFactory(IShardedSqlConnectionFactory inner) : IShardedSqlConnectionFactory
+{
+    public ShardMap Map => inner.Map;
+
+    public ShardRoute Resolve(Guid jobId) => inner.Resolve(jobId);
+
+    public ISqlConnectionFactory<JobOrchestratorDb> ForShard(int shardId) =>
+        new CommitThenFailConnectionFactory<JobOrchestratorDb>(inner.ForShard(shardId));
 }
