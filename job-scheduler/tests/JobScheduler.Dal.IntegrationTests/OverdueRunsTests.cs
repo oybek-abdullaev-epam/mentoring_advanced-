@@ -22,7 +22,7 @@ public class OverdueRunsTests(AzureSqlFixture fixture, ITestOutputHelper output)
 
         // The replica applies the log in order, so once the last write (Succeeded) is visible, the claims are too.
         var (_, elapsed) = await Polling.UntilAsync(
-            () => Fixture.Runs.GetRunAsync(finished.Key, ReadConsistency.Eventual, Ct),
+            () => Fixture.Runs.GetRunAsync(finished.Key, ConsistencyLevel.Eventual, Ct),
             run => run?.Status == JobRunStatus.Succeeded,
             Ct);
         Output.WriteLine($"HA replica lag observed (job-orchestrator): {elapsed.TotalMilliseconds:F0} ms");

@@ -26,7 +26,7 @@ public class RunStatusTests(AzureSqlFixture fixture, ITestOutputHelper output) :
         Assert.False(await Fixture.Runs.TryUpdateStatusAsync(run.Key, JobRunStatus.Running, JobRunStatus.TimedOut, now.AddSeconds(4), "late", Ct));
         Assert.False(await Fixture.Runs.TryUpdateStatusAsync(run.Key, JobRunStatus.Running, JobRunStatus.Failed, now.AddSeconds(5), "late", Ct));
 
-        var stored = await Fixture.Runs.GetRunAsync(run.Key, ReadConsistency.Strong, Ct);
+        var stored = await Fixture.Runs.GetRunAsync(run.Key, ConsistencyLevel.Strong, Ct);
         Assert.NotNull(stored);
         Assert.Equal(JobRunStatus.Succeeded, stored.Status);
         Assert.Equal(now.AddSeconds(1), stored.StartedAt);
@@ -44,13 +44,13 @@ public class RunStatusTests(AzureSqlFixture fixture, ITestOutputHelper output) :
 
         // Not the owner: a no-op, the owner's lock stays.
         await Fixture.Runs.ReleaseLockAsync(run.JobId, Guid.NewGuid(), Ct);
-        var stillLocked = await Fixture.Snapshots.GetAsync(run.JobId, ReadConsistency.Strong, Ct);
+        var stillLocked = await Fixture.Snapshots.GetAsync(run.JobId, ConsistencyLevel.Strong, Ct);
         Assert.NotNull(stillLocked);
         Assert.Equal(run.RunId, stillLocked.CurrentRunId);
         Assert.NotNull(stillLocked.LockedUntil);
 
         await Fixture.Runs.ReleaseLockAsync(run.JobId, run.RunId, Ct);
-        var released = await Fixture.Snapshots.GetAsync(run.JobId, ReadConsistency.Strong, Ct);
+        var released = await Fixture.Snapshots.GetAsync(run.JobId, ConsistencyLevel.Strong, Ct);
         Assert.NotNull(released);
         Assert.Null(released.CurrentRunId);
         Assert.Null(released.LockedUntil);

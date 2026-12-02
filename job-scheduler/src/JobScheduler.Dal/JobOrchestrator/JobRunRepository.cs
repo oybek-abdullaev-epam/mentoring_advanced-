@@ -2,6 +2,7 @@ using System.Text.Json;
 using Dapper;
 using JobScheduler.Dal.Common;
 using JobScheduler.Dal.Connections;
+using JobScheduler.Dal.Consistency;
 using JobScheduler.Dal.Contracts;
 using JobScheduler.Dal.Sharding;
 using Microsoft.Data.SqlClient;
@@ -220,6 +221,8 @@ public sealed class JobRunRepository(IShardedSqlConnectionFactory connections, T
         ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(batchSize, 0);
         RequireShard(shardId);
 
+        ConsistencyLog.Decision(logger, nameof(GetPendingRunOutboxAsync), ConsistencyResolver.Fixed(DbRole.ReadWrite));
+
         var messages = await connections.ForShard(shardId).ExecuteAsync<IReadOnlyList<RunOutboxMessage>>(DbRole.ReadWrite, async (connection, _, token) =>
         {
             var rows = await connection.QueryAsync<RunOutboxMessage>(new CommandDefinition(GetPendingRunOutboxSql, new { BatchSize = batchSize }, cancellationToken: token)).ConfigureAwait(false);
@@ -244,12 +247,14 @@ public sealed class JobRunRepository(IShardedSqlConnectionFactory connections, T
         OrchestratorLog.Operation(logger, nameof(MarkRunOutboxProcessedAsync), Guid.Empty, OrchestratorLog.NoBucket, shardId, PartitionKeys.JobRunOutbox(key), DbRole.ReadWrite);
     }
 
-    public async Task<JobRunView?> GetRunAsync(RunKey run, ReadConsistency consistency = ReadConsistency.Eventual, CancellationToken ct = default)
+    public async Task<JobRunView?> GetRunAsync(RunKey run, ConsistencyLevel consistency, CancellationToken ct = default)
     {
+        var decision = ConsistencyResolver.ResolveUntracked(consistency, DbRole.ReadOnly);
+        var role = decision.Role;
         DateTimeGuard.ThrowIfLocal(run.ScheduledFor, nameof(run));
+        ConsistencyLog.Decision(logger, nameof(GetRunAsync), decision);
 
         var route = connections.Resolve(run.JobId);
-        var role = consistency.ToRole();
         var view = await connections.ForShard(route.ShardId).ExecuteAsync(role,
             (connection, _, token) => connection.QuerySingleOrDefaultAsync<JobRunView>(new CommandDefinition(GetRunSql, new { run.RunId, run.ScheduledFor }, cancellationToken: token)),
             ct).ConfigureAwait(false);
@@ -262,6 +267,8 @@ public sealed class JobRunRepository(IShardedSqlConnectionFactory connections, T
     {
         ArgumentOutOfRangeException.ThrowIfLessThan(take, 1);
         ArgumentOutOfRangeException.ThrowIfGreaterThan(take, MaxHistoryTake);
+
+        ConsistencyLog.Decision(logger, nameof(GetRunHistoryAsync), ConsistencyResolver.Fixed(DbRole.Reporting));
 
         var route = connections.Resolve(jobId);
         var history = await connections.ForShard(route.ShardId).ExecuteAsync<IReadOnlyList<JobRunView>>(DbRole.Reporting, async (connection, _, token) =>
@@ -278,6 +285,8 @@ public sealed class JobRunRepository(IShardedSqlConnectionFactory connections, T
     {
         ArgumentOutOfRangeException.ThrowIfLessThan(limit, 1);
         ArgumentOutOfRangeException.ThrowIfGreaterThan(limit, MaxOverdueLimit);
+
+        ConsistencyLog.Decision(logger, nameof(GetOverdueRunsAsync), ConsistencyResolver.Fixed(DbRole.ReadOnly));
 
         return await OverdueFanOut.RunAsync(
             connections.Map.ShardIds,

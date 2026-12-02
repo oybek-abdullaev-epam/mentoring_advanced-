@@ -2,12 +2,18 @@ using System.Text.Json;
 using Dapper;
 using JobScheduler.Dal.Common;
 using JobScheduler.Dal.Connections;
+using JobScheduler.Dal.Consistency;
 using JobScheduler.Dal.Contracts;
 using Microsoft.Data.SqlClient;
+using Microsoft.Extensions.Logging;
 
 namespace JobScheduler.Dal.JobDetails;
 
-public sealed class JobRepository(ISqlConnectionFactory<JobDetailsDb> connectionFactory, TimeProvider timeProvider) : IJobRepository
+public sealed class JobRepository(
+    ISqlConnectionFactory<JobDetailsDb> connectionFactory,
+    IReadAfterWriteTracker tracker,
+    TimeProvider timeProvider,
+    ILogger<JobRepository> logger) : IJobRepository
 {
     private const string InsertJobSql = """
         INSERT INTO dbo.Job (Id, UserId, Name, Description, Status, ConcurrencyMode, Version, CreatedAt, UpdatedAt)
@@ -70,7 +76,12 @@ public sealed class JobRepository(ISqlConnectionFactory<JobDetailsDb> connection
 
     private const string OutboxExistsSql = "SELECT 1 FROM dbo.JobOutbox WHERE Id = @OutboxId;";
 
-    private const string OutboxVersionSql = "SELECT JobVersion FROM dbo.JobOutbox WHERE Id = @OutboxId;";
+    private const string OutboxVersionSql = """
+        SELECT o.JobVersion AS Version, j.UserId
+        FROM dbo.JobOutbox o
+        JOIN dbo.Job j ON j.Id = o.JobId
+        WHERE o.Id = @OutboxId;
+        """;
 
     private const string GetJobUserIdSql = "SELECT UserId FROM dbo.Job WHERE Id = @JobId;";
 
@@ -122,7 +133,7 @@ public sealed class JobRepository(ISqlConnectionFactory<JobDetailsDb> connection
         // the earlier attempt committed, and a retry would otherwise surface as a false DuplicateJobNameException.
         var outboxId = Ids.NewId();
 
-        return await connectionFactory.ExecuteAsync(DbRole.ReadWrite, async (connection, attempt, token) =>
+        var created = await connectionFactory.ExecuteAsync(DbRole.ReadWrite, async (connection, attempt, token) =>
         {
             if (attempt > 1 && await connection.QuerySingleOrDefaultAsync<int?>(new CommandDefinition(OutboxExistsSql, new { OutboxId = outboxId }, cancellationToken: token)).ConfigureAwait(false) is not null)
             {
@@ -159,17 +170,29 @@ public sealed class JobRepository(ISqlConnectionFactory<JobDetailsDb> connection
 
             return view;
         }, ct).ConfigureAwait(false);
+
+        // After ExecuteAsync, not inside the retry lambda: an attempt that later fails must not start a cooldown.
+        TrackWrite(created.UserId, created.Id);
+        return created;
     }
 
-    public async Task<JobDetailsView?> GetJobAsync(Guid jobId, ReadConsistency consistency = ReadConsistency.Eventual, CancellationToken ct = default)
+    public async Task<JobDetailsView?> GetJobAsync(Guid jobId, ConsistencyLevel consistency, CancellationToken ct = default)
     {
-        return await connectionFactory.ExecuteAsync(consistency.ToRole(),
+        var key = ReadAfterWriteKeys.Job(jobId);
+        var decision = ConsistencyResolver.Resolve(consistency, DbRole.ReadOnly, tracker, key);
+        ConsistencyLog.Decision(logger, nameof(GetJobAsync), decision, key);
+
+        return await connectionFactory.ExecuteAsync(decision.Role,
             (connection, _, token) => QueryViewAsync(connection, null, jobId, token), ct).ConfigureAwait(false);
     }
 
-    public async Task<IReadOnlyList<JobDetailsView>> ListJobsByUserAsync(Guid userId, CancellationToken ct = default)
+    public async Task<IReadOnlyList<JobDetailsView>> ListJobsByUserAsync(Guid userId, ConsistencyLevel consistency, CancellationToken ct = default)
     {
-        return await connectionFactory.ExecuteAsync<IReadOnlyList<JobDetailsView>>(DbRole.ReadOnly, async (connection, _, token) =>
+        var key = ReadAfterWriteKeys.User(userId);
+        var decision = ConsistencyResolver.Resolve(consistency, DbRole.ReadOnly, tracker, key);
+        ConsistencyLog.Decision(logger, nameof(ListJobsByUserAsync), decision, key);
+
+        return await connectionFactory.ExecuteAsync<IReadOnlyList<JobDetailsView>>(decision.Role, async (connection, _, token) =>
         {
             var rows = await connection.QueryAsync<JobDetailsView>(new CommandDefinition(ListJobsByUserSql, new { UserId = userId }, cancellationToken: token)).ConfigureAwait(false);
             return rows.AsList();
@@ -188,11 +211,11 @@ public sealed class JobRepository(ISqlConnectionFactory<JobDetailsDb> connection
 
         var outboxId = Ids.NewId();
 
-        return await connectionFactory.ExecuteAsync(DbRole.ReadWrite, async (connection, attempt, token) =>
+        var written = await connectionFactory.ExecuteAsync(DbRole.ReadWrite, async (connection, attempt, token) =>
         {
-            if (attempt > 1 && await FindCommittedVersionAsync(connection, outboxId, token).ConfigureAwait(false) is { } committedVersion)
+            if (attempt > 1 && await FindCommittedWriteAsync(connection, outboxId, token).ConfigureAwait(false) is { } committed)
             {
-                return committedVersion;
+                return committed;
             }
 
             await using var transaction = connection.BeginTransaction();
@@ -216,10 +239,10 @@ public sealed class JobRepository(ISqlConnectionFactory<JobDetailsDb> connection
                 await Execute(connection, transaction, UpdateScheduleSql, ScheduleParams(cmd.JobId, cmd.Schedule.ScheduleType, startAt, cmd.Schedule.RepeatStepSize, cmd.Schedule.RepeatStepUnit), token).ConfigureAwait(false);
                 await Execute(connection, transaction, UpdateLaunchDetailsSql, LaunchParams(cmd.JobId, cmd.LaunchDetails.Endpoint, cmd.LaunchDetails.HttpMethod, cmd.LaunchDetails.Headers, cmd.LaunchDetails.Payload), token).ConfigureAwait(false);
 
-                var version = await WriteOutboxFromCurrentStateAsync(connection, transaction, outboxId, cmd.JobId, OutboxEventType.JobUpdated, utcNow, token).ConfigureAwait(false);
+                var write = await WriteOutboxFromCurrentStateAsync(connection, transaction, outboxId, cmd.JobId, OutboxEventType.JobUpdated, utcNow, token).ConfigureAwait(false);
 
                 await transaction.CommitAsync(token).ConfigureAwait(false);
-                return version;
+                return write;
             }
             catch (SqlException ex) when (IsUniqueViolation(ex))
             {
@@ -230,6 +253,9 @@ public sealed class JobRepository(ISqlConnectionFactory<JobDetailsDb> connection
                 throw new DuplicateJobNameException(userId, cmd.Name, ex);
             }
         }, ct).ConfigureAwait(false);
+
+        TrackWrite(written.UserId, cmd.JobId);
+        return written.Version;
     }
 
     public async Task<int> SoftDeleteJobAsync(Guid jobId, int expectedVersion, CancellationToken ct)
@@ -238,11 +264,11 @@ public sealed class JobRepository(ISqlConnectionFactory<JobDetailsDb> connection
 
         var outboxId = Ids.NewId();
 
-        return await connectionFactory.ExecuteAsync(DbRole.ReadWrite, async (connection, attempt, token) =>
+        var written = await connectionFactory.ExecuteAsync(DbRole.ReadWrite, async (connection, attempt, token) =>
         {
-            if (attempt > 1 && await FindCommittedVersionAsync(connection, outboxId, token).ConfigureAwait(false) is { } committedVersion)
+            if (attempt > 1 && await FindCommittedWriteAsync(connection, outboxId, token).ConfigureAwait(false) is { } committed)
             {
-                return committedVersion;
+                return committed;
             }
 
             await using var transaction = connection.BeginTransaction();
@@ -260,16 +286,21 @@ public sealed class JobRepository(ISqlConnectionFactory<JobDetailsDb> connection
                 throw new ConcurrencyConflictException(jobId, expectedVersion);
             }
 
-            var version = await WriteOutboxFromCurrentStateAsync(connection, transaction, outboxId, jobId, OutboxEventType.JobDeleted, utcNow, token).ConfigureAwait(false);
+            var write = await WriteOutboxFromCurrentStateAsync(connection, transaction, outboxId, jobId, OutboxEventType.JobDeleted, utcNow, token).ConfigureAwait(false);
 
             await transaction.CommitAsync(token).ConfigureAwait(false);
-            return version;
+            return write;
         }, ct).ConfigureAwait(false);
+
+        TrackWrite(written.UserId, jobId);
+        return written.Version;
     }
 
     public async Task<IReadOnlyList<JobOutboxMessage>> GetPendingOutboxAsync(int batchSize, CancellationToken ct)
     {
         ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(batchSize, 0);
+
+        ConsistencyLog.Decision(logger, nameof(GetPendingOutboxAsync), ConsistencyResolver.Fixed(DbRole.ReadWrite));
 
         return await connectionFactory.ExecuteAsync<IReadOnlyList<JobOutboxMessage>>(DbRole.ReadWrite, async (connection, _, token) =>
         {
@@ -295,22 +326,40 @@ public sealed class JobRepository(ISqlConnectionFactory<JobDetailsDb> connection
 
     // Re-selects inside the writing transaction (same connection, sees its own uncommitted changes) so the outbox
     // payload is exactly the row state that will be committed, including the bumped Version.
-    private async Task<int> WriteOutboxFromCurrentStateAsync(
+    private async Task<CommittedWrite> WriteOutboxFromCurrentStateAsync(
         SqlConnection connection, SqlTransaction transaction, Guid outboxId, Guid jobId, OutboxEventType eventType, DateTime utcNow, CancellationToken ct)
     {
         var view = await QueryViewAsync(connection, transaction, jobId, ct).ConfigureAwait(false)
             ?? throw new InvalidOperationException($"Job {jobId} disappeared inside its own transaction.");
 
         await InsertOutboxAsync(connection, transaction, outboxId, view, eventType, utcNow, ct).ConfigureAwait(false);
-        return view.Version;
+        return new CommittedWrite(view.Version, view.UserId);
     }
 
     private static Task<JobDetailsView?> QueryViewAsync(SqlConnection connection, SqlTransaction? transaction, Guid jobId, CancellationToken ct) =>
         connection.QuerySingleOrDefaultAsync<JobDetailsView>(new CommandDefinition(GetJobSql, new { JobId = jobId }, transaction, cancellationToken: ct));
 
     // The outbox row is written in the same transaction as the change, so finding it means that attempt committed.
-    private static Task<int?> FindCommittedVersionAsync(SqlConnection connection, Guid outboxId, CancellationToken ct) =>
-        connection.QuerySingleOrDefaultAsync<int?>(new CommandDefinition(OutboxVersionSql, new { OutboxId = outboxId }, cancellationToken: ct));
+    private static async Task<CommittedWrite?> FindCommittedWriteAsync(SqlConnection connection, Guid outboxId, CancellationToken ct)
+    {
+        var row = await connection.QuerySingleOrDefaultAsync<CommittedWriteRow>(new CommandDefinition(OutboxVersionSql, new { OutboxId = outboxId }, cancellationToken: ct)).ConfigureAwait(false);
+        return row is null ? null : new CommittedWrite(row.Version, row.UserId);
+    }
+
+    private void TrackWrite(Guid userId, Guid jobId)
+    {
+        tracker.TrackWrite(ReadAfterWriteKeys.User(userId));
+        tracker.TrackWrite(ReadAfterWriteKeys.Job(jobId));
+    }
+
+    private sealed record CommittedWrite(int Version, Guid UserId);
+
+    private sealed class CommittedWriteRow
+    {
+        public int Version { get; set; }
+
+        public Guid UserId { get; set; }
+    }
 
     private static Task InsertOutboxAsync(
         SqlConnection connection, SqlTransaction transaction, Guid outboxId, JobDetailsView view, OutboxEventType eventType, DateTime utcNow, CancellationToken ct) =>

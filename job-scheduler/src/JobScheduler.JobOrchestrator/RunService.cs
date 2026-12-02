@@ -1,0 +1,125 @@
+using JobScheduler.Dal.Contracts;
+using JobScheduler.Dal.JobOrchestrator;
+using Microsoft.Extensions.Logging;
+
+namespace JobScheduler.JobOrchestrator;
+
+internal sealed class RunService(IJobRunRepository runs, TimeProvider timeProvider, ILogger<RunService> logger) : IRunService
+{
+    // The DAL rejects values above these; checking here turns them into a 400 instead of a 500.
+    private const int MaxHistoryTake = 500;
+    private const int MaxOverdueLimit = 1000;
+
+    public async Task<StatusReportResult> ReportStatusAsync(RunKey run, JobRunStatus next, string? errorSummary, CancellationToken ct)
+    {
+        var current = await ReadForDecisionAsync(run, nameof(ReportStatusAsync), ct).ConfigureAwait(false);
+        if (current is null)
+        {
+            return new StatusReportResult(StatusReportOutcome.NotFound, null);
+        }
+
+        if (current.Status == next)
+        {
+            // Releasing is idempotent, so a repeated terminal report also heals a lock the first attempt did not release.
+            if (JobRunStatusTransitions.IsTerminal(next))
+            {
+                await runs.ReleaseLockAsync(run.JobId, run.RunId, ct).ConfigureAwait(false);
+            }
+
+            return new StatusReportResult(StatusReportOutcome.AlreadyInState, current.Status);
+        }
+
+        if (!JobRunStatusTransitions.IsAllowed(current.Status, next))
+        {
+            return new StatusReportResult(StatusReportOutcome.InvalidTransition, current.Status);
+        }
+
+        var updated = await runs.TryUpdateStatusAsync(run, current.Status, next, Now(), errorSummary, ct).ConfigureAwait(false);
+        if (!updated)
+        {
+            var latest = await ReadForDecisionAsync(run, nameof(ReportStatusAsync), ct).ConfigureAwait(false);
+            return latest is null
+                ? new StatusReportResult(StatusReportOutcome.NotFound, null)
+                : new StatusReportResult(StatusReportOutcome.Conflict, latest.Status);
+        }
+
+        if (JobRunStatusTransitions.IsTerminal(next))
+        {
+            await runs.ReleaseLockAsync(run.JobId, run.RunId, ct).ConfigureAwait(false);
+        }
+
+        return new StatusReportResult(StatusReportOutcome.Updated, next);
+    }
+
+    public async Task<JobRunView?> GetRunAsync(RunKey run, CancellationToken ct)
+    {
+        OrchestratorLog.Read(logger, nameof(GetRunAsync), run.JobId, run.RunId, OrchestratorConsistency.RunDisplay);
+
+        return await runs.GetRunAsync(run, OrchestratorConsistency.RunDisplay, ct).ConfigureAwait(false);
+    }
+
+    public async Task<IReadOnlyList<JobRunView>> GetHistoryAsync(Guid jobId, int take, CancellationToken ct)
+    {
+        if (take is < 1 or > MaxHistoryTake)
+        {
+            throw new OrchestratorValidationException("take", $"take must be between 1 and {MaxHistoryTake}.");
+        }
+
+        OrchestratorLog.Read(logger, nameof(GetHistoryAsync), jobId, null, OrchestratorConsistency.RunHistory);
+
+        return await runs.GetRunHistoryAsync(jobId, take, ct).ConfigureAwait(false);
+    }
+
+    public async Task<IReadOnlyList<JobRunView>> GetOverdueAsync(int limit, CancellationToken ct)
+    {
+        ThrowIfLimitInvalid(limit);
+        OrchestratorLog.Read(logger, nameof(GetOverdueAsync), null, null, OrchestratorConsistency.OverdueScan);
+
+        return await runs.GetOverdueRunsAsync(Now(), limit, ct).ConfigureAwait(false);
+    }
+
+    // Eventual nominates, Strong confirms: the candidates come from HA replicas, and the compare-and-set on the primary decides.
+    public async Task<TimeOutSummary> TimeOutOverdueAsync(int limit, CancellationToken ct)
+    {
+        ThrowIfLimitInvalid(limit);
+        OrchestratorLog.Read(logger, nameof(TimeOutOverdueAsync), null, null, OrchestratorConsistency.OverdueScan);
+
+        var candidates = await runs.GetOverdueRunsAsync(Now(), limit, ct).ConfigureAwait(false);
+
+        var timedOut = 0;
+        foreach (var candidate in candidates)
+        {
+            // A replica that lags behind the real status makes the compare-and-set fail. The run is skipped now
+            // and caught by a later scan. That is accepted: a skipped run is never wrongly timed out.
+            var applied = JobRunStatusTransitions.IsAllowed(candidate.Status, JobRunStatus.TimedOut)
+                && await runs.TryUpdateStatusAsync(candidate.Key, candidate.Status, JobRunStatus.TimedOut, Now(), null, ct).ConfigureAwait(false);
+
+            if (applied)
+            {
+                await runs.ReleaseLockAsync(candidate.JobId, candidate.Id, ct).ConfigureAwait(false);
+                timedOut++;
+            }
+
+            OrchestratorLog.TimeOut(logger, candidate.Id, applied);
+        }
+
+        return new TimeOutSummary(candidates.Count, timedOut, candidates.Count - timedOut);
+    }
+
+    private async Task<JobRunView?> ReadForDecisionAsync(RunKey run, string operation, CancellationToken ct)
+    {
+        OrchestratorLog.Read(logger, operation, run.JobId, run.RunId, OrchestratorConsistency.RunDecision);
+
+        return await runs.GetRunAsync(run, OrchestratorConsistency.RunDecision, ct).ConfigureAwait(false);
+    }
+
+    private static void ThrowIfLimitInvalid(int limit)
+    {
+        if (limit is < 1 or > MaxOverdueLimit)
+        {
+            throw new OrchestratorValidationException("limit", $"limit must be between 1 and {MaxOverdueLimit}.");
+        }
+    }
+
+    private DateTime Now() => timeProvider.GetUtcNow().UtcDateTime;
+}

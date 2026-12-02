@@ -70,11 +70,11 @@ public class PartitioningTests(AzureSqlFixture fixture, ITestOutputHelper output
         // The same run id with the wrong day finds no row: ScheduledFor is part of the lookup.
         var wrongDay = run.Key with { ScheduledFor = run.ScheduledFor.AddDays(1) };
         Assert.False(await Fixture.Runs.TryUpdateStatusAsync(wrongDay, JobRunStatus.Pending, JobRunStatus.Running, now.AddSeconds(1), null, Ct));
-        Assert.Null(await Fixture.Runs.GetRunAsync(wrongDay, ReadConsistency.Strong, Ct));
-        Assert.Equal(JobRunStatus.Pending, (await Fixture.Runs.GetRunAsync(run.Key, ReadConsistency.Strong, Ct))?.Status);
+        Assert.Null(await Fixture.Runs.GetRunAsync(wrongDay, ConsistencyLevel.Strong, Ct));
+        Assert.Equal(JobRunStatus.Pending, (await Fixture.Runs.GetRunAsync(run.Key, ConsistencyLevel.Strong, Ct))?.Status);
 
         Assert.True(await Fixture.Runs.TryUpdateStatusAsync(run.Key, JobRunStatus.Pending, JobRunStatus.Running, now.AddSeconds(2), null, Ct));
-        Assert.Equal(JobRunStatus.Running, (await Fixture.Runs.GetRunAsync(run.Key, ReadConsistency.Strong, Ct))?.Status);
+        Assert.Equal(JobRunStatus.Running, (await Fixture.Runs.GetRunAsync(run.Key, ConsistencyLevel.Strong, Ct))?.Status);
     }
 
     [Fact]

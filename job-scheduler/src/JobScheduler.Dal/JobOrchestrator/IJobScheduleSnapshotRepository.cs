@@ -9,6 +9,6 @@ public interface IJobScheduleSnapshotRepository
     // duplicate outbox deliveries are harmless. Never touches CurrentRunId / LockedUntil.
     Task<SnapshotUpsertResult> UpsertAsync(JobScheduleSnapshot snapshot, CancellationToken ct);
 
-    // Eventual reads the HA replica (lag); Strong reads the primary.
-    Task<JobScheduleSnapshot?> GetAsync(Guid jobId, ReadConsistency consistency = ReadConsistency.Eventual, CancellationToken ct = default);
+    // Eventual reads the HA replica (lag); Strong reads the primary. ReadAfterWrite throws: nothing here is read right after a user write.
+    Task<JobScheduleSnapshot?> GetAsync(Guid jobId, ConsistencyLevel consistency, CancellationToken ct = default);
 }

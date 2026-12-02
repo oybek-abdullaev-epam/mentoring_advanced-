@@ -1,7 +1,10 @@
 using JobScheduler.Dal.Connections;
+using JobScheduler.Dal.Consistency;
 using JobScheduler.Dal.Contracts;
 using JobScheduler.Dal.JobDetails;
 using Microsoft.Data.SqlClient;
+using Microsoft.Extensions.Logging.Abstractions;
+using NSubstitute;
 
 namespace JobScheduler.Dal.UnitTests;
 
@@ -16,7 +19,7 @@ public class JobRepositoryValidationTests
             throw new InvalidOperationException("should not open");
     }
 
-    private static readonly JobRepository Repository = new(new ThrowingConnectionFactory(), TimeProvider.System);
+    private static readonly JobRepository Repository = new(new ThrowingConnectionFactory(), Substitute.For<IReadAfterWriteTracker>(), TimeProvider.System, NullLogger<JobRepository>.Instance);
 
     private static readonly JobScheduleSpec OneTime = new() { ScheduleType = ScheduleType.OneTime, StartAt = new DateTime(2099, 1, 1) };
 

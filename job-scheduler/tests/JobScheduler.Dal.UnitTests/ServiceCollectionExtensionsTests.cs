@@ -1,5 +1,6 @@
 using Azure.Core;
 using JobScheduler.Dal.Connections;
+using JobScheduler.Dal.Consistency;
 using JobScheduler.Dal.DependencyInjection;
 using JobScheduler.Dal.JobDetails;
 using JobScheduler.Dal.JobOrchestrator;
@@ -7,6 +8,7 @@ using JobScheduler.Dal.Sharding;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Options;
+using NSubstitute;
 
 namespace JobScheduler.Dal.UnitTests;
 
@@ -45,6 +47,46 @@ public class ServiceCollectionExtensionsTests
         Assert.Contains("Database=job-details", options.JobDetails.ConnectionString);
         Assert.Contains("sql-x-eus.database.windows.net", options.JobOrchestrator.ConnectionString);
         Assert.Equal("job-orchestrator-reporting", options.JobOrchestrator.ReportingDatabase);
+    }
+
+    private static IConfiguration CooldownConfig(string value) => new ConfigurationBuilder()
+        .AddInMemoryCollection(new Dictionary<string, string?> { ["JobSchedulerDal:ReadAfterWrite:CooldownPeriod"] = value })
+        .Build();
+
+    [Fact]
+    public void ReadAfterWriteTracker_Resolves_WithAFiveSecondDefaultCooldown()
+    {
+        using var provider = new ServiceCollection().AddLogging().AddJobSchedulerDal(Config()).BuildServiceProvider();
+
+        Assert.NotNull(provider.GetRequiredService<IReadAfterWriteTracker>());
+        Assert.Equal(TimeSpan.FromSeconds(5), provider.GetRequiredService<IOptions<JobSchedulerDalOptions>>().Value.ReadAfterWrite.CooldownPeriod);
+    }
+
+    [Fact]
+    public void ReadAfterWriteCooldown_BindsFromConfiguration()
+    {
+        using var provider = new ServiceCollection().AddLogging().AddJobSchedulerDal(CooldownConfig("00:00:12")).BuildServiceProvider();
+
+        Assert.Equal(TimeSpan.FromSeconds(12), provider.GetRequiredService<IOptions<JobSchedulerDalOptions>>().Value.ReadAfterWrite.CooldownPeriod);
+    }
+
+    [Theory]
+    [InlineData("00:00:00")]
+    [InlineData("-00:00:01")]
+    public void ReadAfterWriteCooldown_NotPositive_FailsWhenTheTrackerIsResolved(string value)
+    {
+        using var provider = new ServiceCollection().AddLogging().AddJobSchedulerDal(CooldownConfig(value)).BuildServiceProvider();
+
+        Assert.Throws<OptionsValidationException>(() => provider.GetRequiredService<IReadAfterWriteTracker>());
+    }
+
+    [Fact]
+    public void ReadAfterWriteTracker_CanBeReplacedByTheHost()
+    {
+        var replacement = Substitute.For<IReadAfterWriteTracker>();
+        using var provider = new ServiceCollection().AddLogging().AddSingleton<IReadAfterWriteTracker>(replacement).AddJobSchedulerDal(Config()).BuildServiceProvider();
+
+        Assert.Same(replacement, provider.GetRequiredService<IReadAfterWriteTracker>());
     }
 
     [Fact]

@@ -1,6 +1,7 @@
 using Azure.Core;
 using Azure.Identity;
 using JobScheduler.Dal.Common;
+using JobScheduler.Dal.Consistency;
 using JobScheduler.Dal.Connections;
 using JobScheduler.Dal.JobDetails;
 using JobScheduler.Dal.JobOrchestrator;
@@ -20,11 +21,15 @@ public static class ServiceCollectionExtensions
 
         DapperConfig.EnsureConfigured();
 
-        services.AddOptions<JobSchedulerDalOptions>().Bind(configuration.GetSection(JobSchedulerDalOptions.SectionName));
+        services.AddOptions<JobSchedulerDalOptions>()
+            .Bind(configuration.GetSection(JobSchedulerDalOptions.SectionName))
+            .Validate(o => o.ReadAfterWrite.CooldownPeriod > TimeSpan.Zero, "JobSchedulerDal:ReadAfterWrite:CooldownPeriod must be greater than zero.");
 
         services.TryAddSingleton<TokenCredential>(_ =>
             new DefaultAzureCredential(new DefaultAzureCredentialOptions { ExcludeInteractiveBrowserCredential = true }));
         services.TryAddSingleton(TimeProvider.System);
+        services.AddMemoryCache();
+        services.TryAddSingleton<IReadAfterWriteTracker, MemoryReadAfterWriteTracker>();
 
         services.TryAddSingleton<AzureSqlTokenProvider>();
         services.TryAddSingleton<ISqlConnectionFactory<JobDetailsDb>, SqlConnectionFactory<JobDetailsDb>>();

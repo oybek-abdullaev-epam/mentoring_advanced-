@@ -1,3 +1,4 @@
+using JobScheduler.Dal.Consistency;
 using JobScheduler.Dal.Sharding;
 
 namespace JobScheduler.Dal.Connections;
@@ -13,4 +14,6 @@ public sealed class JobSchedulerDalOptions
     public List<ShardOptions> JobOrchestratorShards { get; set; } = [];
 
     public SqlRetryOptions Retry { get; set; } = new();
+
+    public ReadAfterWriteOptions ReadAfterWrite { get; set; } = new();
 }

@@ -58,12 +58,12 @@ public class ClaimTests(AzureSqlFixture fixture, ITestOutputHelper output) : Int
         Assert.Equal(snapshot.NextRunAt, claimed.ScheduledFor);
         Assert.Equal(expectedNext, claimed.NextRunAt);
 
-        var stored = await Fixture.Snapshots.GetAsync(snapshot.JobId, ReadConsistency.Strong, Ct);
+        var stored = await Fixture.Snapshots.GetAsync(snapshot.JobId, ConsistencyLevel.Strong, Ct);
         Assert.NotNull(stored);
         Assert.Equal(JobStatus.Active, stored.Status);
         Assert.Equal(expectedNext, stored.NextRunAt);
 
-        var run = await Fixture.Runs.GetRunAsync(claimed.Key, ReadConsistency.Strong, Ct);
+        var run = await Fixture.Runs.GetRunAsync(claimed.Key, ConsistencyLevel.Strong, Ct);
         Assert.NotNull(run);
         Assert.Equal(JobRunStatus.Pending, run.Status);
         Assert.Equal(now + Lease, run.Deadline);
@@ -81,7 +81,7 @@ public class ClaimTests(AzureSqlFixture fixture, ITestOutputHelper output) : Int
 
         Assert.Equal(JobRunStatus.Pending, claimed.Status);
         Assert.Null(claimed.NextRunAt);
-        var stored = await Fixture.Snapshots.GetAsync(snapshot.JobId, ReadConsistency.Strong, Ct);
+        var stored = await Fixture.Snapshots.GetAsync(snapshot.JobId, ConsistencyLevel.Strong, Ct);
         Assert.Equal(JobStatus.Inactive, stored?.Status);
 
         // A second claim at a later time finds nothing: the one-time job is already spent.
@@ -101,7 +101,7 @@ public class ClaimTests(AzureSqlFixture fixture, ITestOutputHelper output) : Int
         var edited = snapshot with { Version = 2, Status = JobStatus.Active };
         Assert.Equal(SnapshotUpsertResult.Updated, await Fixture.Snapshots.UpsertAsync(edited, Ct));
 
-        var stored = await Fixture.Snapshots.GetAsync(snapshot.JobId, ReadConsistency.Strong, Ct);
+        var stored = await Fixture.Snapshots.GetAsync(snapshot.JobId, ConsistencyLevel.Strong, Ct);
         Assert.Equal(JobStatus.Inactive, stored?.Status);
         Assert.Empty(await ClaimAsync(now.AddMinutes(10), snapshot.JobId));
         Assert.Equal(1, await PrimaryDb.ScalarAsync<JobOrchestratorDb, int>(
@@ -110,7 +110,7 @@ public class ClaimTests(AzureSqlFixture fixture, ITestOutputHelper output) : Int
         // Moving StartAt to a new time reactivates the job.
         var moved = snapshot with { Version = 3, Status = JobStatus.Active, NextRunAt = snapshot.NextRunAt.AddHours(1) };
         Assert.Equal(SnapshotUpsertResult.Updated, await Fixture.Snapshots.UpsertAsync(moved, Ct));
-        stored = await Fixture.Snapshots.GetAsync(snapshot.JobId, ReadConsistency.Strong, Ct);
+        stored = await Fixture.Snapshots.GetAsync(snapshot.JobId, ConsistencyLevel.Strong, Ct);
         Assert.Equal(JobStatus.Active, stored?.Status);
     }
 
@@ -152,7 +152,7 @@ public class ClaimTests(AzureSqlFixture fixture, ITestOutputHelper output) : Int
 
         Assert.Empty(await ClaimAsync(now, snapshot.JobId));
 
-        var stored = await Fixture.Snapshots.GetAsync(snapshot.JobId, ReadConsistency.Strong, Ct);
+        var stored = await Fixture.Snapshots.GetAsync(snapshot.JobId, ConsistencyLevel.Strong, Ct);
         Assert.NotNull(stored);
         Assert.Null(stored.CurrentRunId);
         Assert.Null(stored.LockedUntil);
@@ -172,10 +172,10 @@ public class ClaimTests(AzureSqlFixture fixture, ITestOutputHelper output) : Int
         Assert.Equal(JobRunStatus.Pending, first.Status);
         Assert.Equal(JobRunStatus.LockFailed, second.Status);
 
-        var locked = await Fixture.Snapshots.GetAsync(snapshot.JobId, ReadConsistency.Strong, Ct);
+        var locked = await Fixture.Snapshots.GetAsync(snapshot.JobId, ConsistencyLevel.Strong, Ct);
         Assert.Equal(first.RunId, locked?.CurrentRunId);
 
-        var run = await Fixture.Runs.GetRunAsync(second.Key, ReadConsistency.Strong, Ct);
+        var run = await Fixture.Runs.GetRunAsync(second.Key, ConsistencyLevel.Strong, Ct);
         Assert.NotNull(run);
         Assert.Equal(JobRunStatus.LockFailed, run.Status);
         Assert.NotNull(run.FinishedAt);

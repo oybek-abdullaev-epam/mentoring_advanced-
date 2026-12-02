@@ -1,9 +1,15 @@
 <Solution>
   <Folder Name="/src/">
     <Project Path="src/JobScheduler.Dal/JobScheduler.Dal.csproj" />
+    <Project Path="src/JobScheduler.JobManager/JobScheduler.JobManager.csproj" />
+    <Project Path="src/JobScheduler.JobManager.Api/JobScheduler.JobManager.Api.csproj" />
+    <Project Path="src/JobScheduler.JobOrchestrator/JobScheduler.JobOrchestrator.csproj" />
+    <Project Path="src/JobScheduler.JobOrchestrator.Api/JobScheduler.JobOrchestrator.Api.csproj" />
   </Folder>
   <Folder Name="/tests/">
     <Project Path="tests/JobScheduler.Dal.IntegrationTests/JobScheduler.Dal.IntegrationTests.csproj" />
     <Project Path="tests/JobScheduler.Dal.UnitTests/JobScheduler.Dal.UnitTests.csproj" />
+    <Project Path="tests/JobScheduler.JobManager.Tests/JobScheduler.JobManager.Tests.csproj" />
+    <Project Path="tests/JobScheduler.JobOrchestrator.Tests/JobScheduler.JobOrchestrator.Tests.csproj" />
   </Folder>
 </Solution>

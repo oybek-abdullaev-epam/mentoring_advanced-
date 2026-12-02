@@ -1,6 +1,6 @@
 # JobScheduler.Dal.IntegrationTests
 
-Integration tests of the DAL against the **real Azure SQL databases** from the Portal guide ([`../../infra/azure-sql/README.md`](../../infra/azure-sql/README.md)). They cover read/write routing (on every shard), replica write rejection, replication lag, both repositories, the claim algorithm, shard placement and day partitions. Without configuration every test is **skipped**, not failed.
+Integration tests of the DAL against the **real Azure SQL databases** from the Portal guide ([`../../infra/azure-sql/README.md`](../../infra/azure-sql/README.md)). They cover read/write routing (on every shard), replica write rejection, replication lag, both repositories, the claim algorithm, shard placement, day partitions and ReadAfterWrite resolution. Without configuration every test is **skipped**, not failed.
 
 ## Configure
 The tests read these keys (user-secrets of this project, or environment variables). Exact values are in step 9 of the Portal guide.
@@ -28,13 +28,15 @@ dotnet test -- --filter-class "JobScheduler.Dal.IntegrationTests.*"  # integrati
 
 | Test class | Needs |
 |---|---|
-| `RoutingTests`, `ReplicationLagTests`, `JobRepositoryTests`, `SnapshotRepositoryTests`, `ClaimTests`, `RunStatusTests`, `OverdueRunsTests`, `RunHistoryTests`, `RetryTests` | one shard (they probe or use every configured shard) |
+| `RoutingTests`, `ReplicationLagTests`, `JobRepositoryTests`, `SnapshotRepositoryTests`, `ClaimTests`, `RunStatusTests`, `OverdueRunsTests`, `RunHistoryTests`, `RetryTests`, `ReadAfterWriteTests` | one shard (they probe or use every configured shard) |
 | `PartitioningTests` | one shard whose partition window covers today and today+7 |
 | `ShardingTests` | two shards |
 
 `PartitioningTests` uses today's date for its run partition test, unlike the other claim tests (2001–2002), because only days near today have a partition of their own. Its window check needs `dbo.usp_MaintainPartitions` to have run today on each shard; if it fails, run the procedure there. The tests never run it themselves, because it truncates whole partitions.
 
 The DAL's Debug logs (`JobScheduler.Dal.*`) go to the output of the running test, and tests assert on them: the `bucket`, `shard` and `partition` of every orchestrator operation, and the shard of every opened connection. Use `--output Detailed` to see them, e.g. `dotnet test -- --filter-class "JobScheduler.Dal.IntegrationTests.ShardingTests" --output Detailed`.
+
+`ReadAfterWriteTests` create a job and then read it back with `ReadAfterWrite`. They assert on the consistency log (EventId 1006): the author's own get and list log `effective=Strong reason=recent-write`, and another user's list logs `effective=Eventual reason=no-recent-write`. The logs are captured by `TestOutputLoggerProvider`.
 
 Replication-lag and routing tests write evidence lines (server names, `Updateability`, lag in ms) to the test output; use `--output Detailed` to see them.
 

@@ -72,7 +72,7 @@ public class JobRepositoryTests(AzureSqlFixture fixture, ITestOutputHelper outpu
         var newVersion = await Fixture.Jobs.UpdateJobAsync(Builders.UpdateOf(created, created.Version, newName), Ct);
 
         Assert.Equal(2, newVersion);
-        var read = await Fixture.Jobs.GetJobAsync(created.Id, ReadConsistency.Strong, Ct);
+        var read = await Fixture.Jobs.GetJobAsync(created.Id, ConsistencyLevel.Strong, Ct);
         Assert.NotNull(read);
         Assert.Equal(newName, read.Name);
         Assert.Equal(2, read.Version);
@@ -111,7 +111,7 @@ public class JobRepositoryTests(AzureSqlFixture fixture, ITestOutputHelper outpu
 
         Assert.Equal(created.Id, exception.EntityId);
         Assert.Equal(created.Version, exception.ExpectedVersion);
-        var stored = await Fixture.Jobs.GetJobAsync(created.Id, ReadConsistency.Strong, Ct);
+        var stored = await Fixture.Jobs.GetJobAsync(created.Id, ConsistencyLevel.Strong, Ct);
         Assert.Equal(JobStatus.Active, stored?.Status);
     }
 
@@ -125,7 +125,7 @@ public class JobRepositoryTests(AzureSqlFixture fixture, ITestOutputHelper outpu
         var newVersion = await Fixture.Jobs.SoftDeleteJobAsync(created.Id, created.Version, Ct);
 
         Assert.Equal(2, newVersion);
-        var deleted = await Fixture.Jobs.GetJobAsync(created.Id, ReadConsistency.Strong, Ct);
+        var deleted = await Fixture.Jobs.GetJobAsync(created.Id, ConsistencyLevel.Strong, Ct);
         Assert.Equal(JobStatus.Deleted, deleted?.Status);
 
         var reused = await CreateAsync(Builders.NewJob(created.UserId, created.Name));

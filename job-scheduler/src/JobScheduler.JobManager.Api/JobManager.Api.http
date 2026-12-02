@@ -1,0 +1,33 @@
+@host = http://localhost:5101
+@userId = 11111111-1111-1111-1111-111111111111
+
+### Create a recurring job
+POST {{host}}/api/jobs
+X-User-Id: {{userId}}
+Content-Type: application/json
+
+{
+  "name": "nightly-report",
+  "description": "Demo job",
+  "concurrencyMode": "Singleton",
+  "schedule": {
+    "scheduleType": "Recurring",
+    "startAt": "2030-01-01T02:00:00Z",
+    "repeatStepSize": 1,
+    "repeatStepUnit": "Day"
+  },
+  "launchDetails": {
+    "endpoint": "https://example.com/hooks/report",
+    "httpMethod": "POST",
+    "headers": { "X-Api-Key": "demo" },
+    "payload": { "report": "daily" }
+  }
+}
+
+### Get a job (replace the id with the one returned above)
+GET {{host}}/api/jobs/00000000-0000-0000-0000-000000000000
+X-User-Id: {{userId}}
+
+### List my jobs
+GET {{host}}/api/jobs
+X-User-Id: {{userId}}

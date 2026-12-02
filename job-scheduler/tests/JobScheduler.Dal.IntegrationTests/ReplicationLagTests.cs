@@ -12,7 +12,7 @@ public class ReplicationLagTests(AzureSqlFixture fixture, ITestOutputHelper outp
         var created = await Fixture.Jobs.CreateJobAsync(Builders.NewJob(), Ct);
         Cleaner.TrackJob(created.Id);
 
-        var read = await Fixture.Jobs.GetJobAsync(created.Id, ReadConsistency.Strong, Ct);
+        var read = await Fixture.Jobs.GetJobAsync(created.Id, ConsistencyLevel.Strong, Ct);
 
         Assert.NotNull(read);
         Assert.Equal(created.Name, read.Name);
@@ -27,7 +27,7 @@ public class ReplicationLagTests(AzureSqlFixture fixture, ITestOutputHelper outp
         Cleaner.TrackJob(created.Id);
 
         var (read, elapsed) = await Polling.UntilAsync(
-            () => Fixture.Jobs.GetJobAsync(created.Id, ReadConsistency.Eventual, Ct),
+            () => Fixture.Jobs.GetJobAsync(created.Id, ConsistencyLevel.Eventual, Ct),
             job => job is not null,
             Ct);
 
@@ -46,7 +46,7 @@ public class ReplicationLagTests(AzureSqlFixture fixture, ITestOutputHelper outp
         await Fixture.Snapshots.UpsertAsync(snapshot, Ct);
 
         var (read, elapsed) = await Polling.UntilAsync(
-            () => Fixture.Snapshots.GetAsync(snapshot.JobId, ReadConsistency.Eventual, Ct),
+            () => Fixture.Snapshots.GetAsync(snapshot.JobId, ConsistencyLevel.Eventual, Ct),
             s => s is not null,
             Ct);
 

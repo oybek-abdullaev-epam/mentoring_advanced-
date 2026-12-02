@@ -165,7 +165,7 @@ Both shards start as empty databases. `001_schema.sql` creates `JobRun` and `Job
 
 ### 4. Read routing
 
-DAL role → connection string → physical target (see [§9.2 Routing](../../../04_02_distributed_data_replication/03-home-task-solution.md#92-routing)). `ReadConsistency.Strong` → `ReadWrite`, `ReadConsistency.Eventual` → `ReadOnly`. All databases use the **same server name** for every role; the gateway routes by application intent. The orchestrator shard is chosen first, from the job's bucket (see [Sharding and partitioning](#sharding-and-partitioning)); the role rules then apply per shard.
+DAL role → connection string → physical target (see [§9.2 Routing](../../../04_02_distributed_data_replication/03-home-task-solution.md#92-routing)). `ConsistencyLevel.Strong` → `ReadWrite`, `ConsistencyLevel.Eventual` → `ReadOnly`. All databases use the **same server name** for every role; the gateway routes by application intent. The orchestrator shard is chosen first, from the job's bucket (see [Sharding and partitioning](#sharding-and-partitioning)); the role rules then apply per shard.
 
 | Database | DAL role | Connection string used (key) | Router adds | Physical target |
 |---|---|---|---|---|

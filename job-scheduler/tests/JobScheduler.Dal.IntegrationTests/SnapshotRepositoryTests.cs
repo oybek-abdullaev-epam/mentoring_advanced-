@@ -21,7 +21,7 @@ public class SnapshotRepositoryTests(AzureSqlFixture fixture, ITestOutputHelper 
         Assert.Equal(SnapshotUpsertResult.IgnoredStale, await Fixture.Snapshots.UpsertAsync(v1, Ct));
         Assert.Equal(SnapshotUpsertResult.IgnoredStale, await Fixture.Snapshots.UpsertAsync(v2, Ct));
 
-        var stored = await Fixture.Snapshots.GetAsync(v1.JobId, ReadConsistency.Strong, Ct);
+        var stored = await Fixture.Snapshots.GetAsync(v1.JobId, ConsistencyLevel.Strong, Ct);
         Assert.NotNull(stored);
         Assert.Equal(2, stored.Version);
         Assert.Equal(JobStatus.Inactive, stored.Status);

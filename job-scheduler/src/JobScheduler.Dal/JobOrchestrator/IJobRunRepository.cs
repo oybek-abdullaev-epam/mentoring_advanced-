@@ -28,7 +28,8 @@ public interface IJobRunRepository
     // createdAt is the partition key of the outbox row: pass the message's CreatedAt.
     Task MarkRunOutboxProcessedAsync(int shardId, Guid outboxId, DateTime createdAt, CancellationToken ct);
 
-    Task<JobRunView?> GetRunAsync(RunKey run, ReadConsistency consistency = ReadConsistency.Eventual, CancellationToken ct = default);
+    // Eventual reads the HA replica (lag); Strong reads the primary. ReadAfterWrite throws, as for snapshots.
+    Task<JobRunView?> GetRunAsync(RunKey run, ConsistencyLevel consistency, CancellationToken ct = default);
 
     // Always the named reporting replica, so history queries never compete with the claimers on the primary.
     // A shard without a reporting database falls back to its HA replica.

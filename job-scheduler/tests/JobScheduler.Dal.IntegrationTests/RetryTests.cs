@@ -1,8 +1,11 @@
 using JobScheduler.Dal.Connections;
+using JobScheduler.Dal.Consistency;
 using JobScheduler.Dal.Contracts;
 using JobScheduler.Dal.JobDetails;
 using JobScheduler.Dal.JobOrchestrator;
+using Microsoft.Extensions.Caching.Memory;
 using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Extensions.Options;
 
 namespace JobScheduler.Dal.IntegrationTests;
 
@@ -21,7 +24,11 @@ public class RetryTests(AzureSqlFixture fixture, ITestOutputHelper output) : Int
         """;
 
     private JobRepository RetryingJobs() =>
-        new(new CommitThenFailConnectionFactory<JobDetailsDb>(Fixture.JobDetailsConnections), TimeProvider.System);
+        new(
+            new CommitThenFailConnectionFactory<JobDetailsDb>(Fixture.JobDetailsConnections),
+            new MemoryReadAfterWriteTracker(new MemoryCache(new MemoryCacheOptions()), Options.Create(new JobSchedulerDalOptions()), TimeProvider.System),
+            TimeProvider.System,
+            NullLogger<JobRepository>.Instance);
 
     private JobRunRepository RetryingRuns() =>
         new(new CommitThenFailShardedConnectionFactory(Fixture.Shards), TimeProvider.System, NullLogger<JobRunRepository>.Instance);
@@ -53,7 +60,7 @@ public class RetryTests(AzureSqlFixture fixture, ITestOutputHelper output) : Int
         var newVersion = await RetryingJobs().UpdateJobAsync(Builders.UpdateOf(created, created.Version, Builders.UniqueName()), Ct);
 
         Assert.Equal(2, newVersion);
-        var stored = await Fixture.Jobs.GetJobAsync(created.Id, ReadConsistency.Strong, Ct);
+        var stored = await Fixture.Jobs.GetJobAsync(created.Id, ConsistencyLevel.Strong, Ct);
         Assert.Equal(2, stored?.Version);
     }
 
@@ -68,7 +75,7 @@ public class RetryTests(AzureSqlFixture fixture, ITestOutputHelper output) : Int
         var newVersion = await RetryingJobs().SoftDeleteJobAsync(created.Id, created.Version, Ct);
 
         Assert.Equal(2, newVersion);
-        var stored = await Fixture.Jobs.GetJobAsync(created.Id, ReadConsistency.Strong, Ct);
+        var stored = await Fixture.Jobs.GetJobAsync(created.Id, ConsistencyLevel.Strong, Ct);
         Assert.Equal(JobStatus.Deleted, stored?.Status);
         var counts = (await PrimaryDb.QueryAsync<JobDetailsDb, (int Job, int Outbox)>(
             Fixture.JobDetailsConnections, JobDetailsCountsSql, new { JobId = created.Id }, Ct)).Single();
@@ -85,7 +92,7 @@ public class RetryTests(AzureSqlFixture fixture, ITestOutputHelper output) : Int
 
         Assert.True(await RetryingRuns().TryUpdateStatusAsync(run.Key, JobRunStatus.Pending, JobRunStatus.Running, now.AddSeconds(1), null, Ct));
 
-        var stored = await Fixture.Runs.GetRunAsync(run.Key, ReadConsistency.Strong, Ct);
+        var stored = await Fixture.Runs.GetRunAsync(run.Key, ConsistencyLevel.Strong, Ct);
         Assert.Equal(JobRunStatus.Running, stored?.Status);
     }
 
@@ -98,7 +105,7 @@ public class RetryTests(AzureSqlFixture fixture, ITestOutputHelper output) : Int
 
         await RetryingRuns().ReleaseLockAsync(run.JobId, run.RunId, Ct);
 
-        var snapshot = await Fixture.Snapshots.GetAsync(run.JobId, ReadConsistency.Strong, Ct);
+        var snapshot = await Fixture.Snapshots.GetAsync(run.JobId, ConsistencyLevel.Strong, Ct);
         Assert.Null(snapshot?.CurrentRunId);
     }
 

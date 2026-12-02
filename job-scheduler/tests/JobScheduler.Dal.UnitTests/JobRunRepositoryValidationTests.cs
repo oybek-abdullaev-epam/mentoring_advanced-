@@ -3,7 +3,9 @@ using JobScheduler.Dal.Contracts;
 using JobScheduler.Dal.JobOrchestrator;
 using JobScheduler.Dal.Sharding;
 using Microsoft.Data.SqlClient;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Extensions.Logging.Testing;
 
 namespace JobScheduler.Dal.UnitTests;
 
@@ -51,10 +53,10 @@ public class JobRunRepositoryValidationTests
     private static readonly DateTime Now = new(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc);
     private static readonly TimeSpan Lease = TimeSpan.FromMinutes(15);
 
-    private static (JobRunRepository Repository, ThrowingConnectionFactory Factory) Create()
+    private static (JobRunRepository Repository, ThrowingConnectionFactory Factory) Create(ILogger<JobRunRepository>? logger = null)
     {
         var factory = new ThrowingConnectionFactory();
-        return (new JobRunRepository(new ThrowingShardedFactory(factory), TimeProvider.System, NullLogger<JobRunRepository>.Instance), factory);
+        return (new JobRunRepository(new ThrowingShardedFactory(factory), TimeProvider.System, logger ?? NullLogger<JobRunRepository>.Instance), factory);
     }
 
     private static readonly DateTime LocalTime = DateTime.SpecifyKind(Now, DateTimeKind.Local);
@@ -214,6 +216,18 @@ public class JobRunRepositoryValidationTests
         Assert.Equal(0, factory.OpenCalls);
     }
 
+    [Fact]
+    public async Task GetPendingRunOutbox_LogsAFixedDecision()
+    {
+        var logger = new FakeLogger<JobRunRepository>();
+        var (repository, _) = Create(logger);
+
+        await Assert.ThrowsAsync<ConnectionRequestedException>(() => repository.GetPendingRunOutboxAsync(0, 10, CancellationToken.None));
+
+        var entry = Assert.Single(logger.Collector.GetSnapshot(), e => e.Id.Id == 1006);
+        Assert.Equal("GetPendingRunOutboxAsync consistency requested=Strong effective=Strong reason=fixed role=ReadWrite key=-", entry.Message);
+    }
+
     [Theory]
     [InlineData(-1)]
     [InlineData(2)]
@@ -248,7 +262,7 @@ public class JobRunRepositoryValidationTests
         var key = Key(LocalTime);
 
         await Assert.ThrowsAsync<ArgumentException>(() => repository.TryUpdateStatusAsync(key, JobRunStatus.Pending, JobRunStatus.Running, Now, null, CancellationToken.None));
-        await Assert.ThrowsAsync<ArgumentException>(() => repository.GetRunAsync(key, ReadConsistency.Strong, CancellationToken.None));
+        await Assert.ThrowsAsync<ArgumentException>(() => repository.GetRunAsync(key, ConsistencyLevel.Strong, CancellationToken.None));
         await Assert.ThrowsAsync<ArgumentException>(() => repository.SetServiceBusSequenceNumberAsync(key, 1, CancellationToken.None));
 
         Assert.Equal(0, factory.OpenCalls);
@@ -269,11 +283,34 @@ public class JobRunRepositoryValidationTests
     {
         var (repository, factory) = Create();
 
-        await Assert.ThrowsAsync<ConnectionRequestedException>(() => repository.GetRunAsync(Key(), ReadConsistency.Eventual, CancellationToken.None));
+        await Assert.ThrowsAsync<ConnectionRequestedException>(() => repository.GetRunAsync(Key(), ConsistencyLevel.Eventual, CancellationToken.None));
         await Assert.ThrowsAsync<ConnectionRequestedException>(() => repository.SetServiceBusSequenceNumberAsync(Key(), 1, CancellationToken.None));
         await Assert.ThrowsAsync<ConnectionRequestedException>(() => repository.ReleaseLockAsync(Guid.NewGuid(), Guid.NewGuid(), CancellationToken.None));
 
         Assert.Equal(3, factory.OpenCalls);
+    }
+
+    [Fact]
+    public async Task GetRun_ReadAfterWrite_IsRejected_BeforeOpeningConnection()
+    {
+        var (repository, factory) = Create();
+
+        var ex = await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() => repository.GetRunAsync(Key(), ConsistencyLevel.ReadAfterWrite, CancellationToken.None));
+
+        Assert.Equal("requested", ex.ParamName);
+        Assert.Equal(0, factory.OpenCalls);
+    }
+
+    [Fact]
+    public async Task SnapshotGet_ReadAfterWrite_IsRejected_BeforeOpeningConnection()
+    {
+        var factory = new ThrowingConnectionFactory();
+        var snapshots = new JobScheduleSnapshotRepository(new ThrowingShardedFactory(factory), NullLogger<JobScheduleSnapshotRepository>.Instance);
+
+        await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() => snapshots.GetAsync(Guid.NewGuid(), ConsistencyLevel.ReadAfterWrite, CancellationToken.None));
+        await Assert.ThrowsAsync<ConnectionRequestedException>(() => snapshots.GetAsync(Guid.NewGuid(), ConsistencyLevel.Eventual, CancellationToken.None));
+
+        Assert.Equal(1, factory.OpenCalls);
     }
 
     [Fact]

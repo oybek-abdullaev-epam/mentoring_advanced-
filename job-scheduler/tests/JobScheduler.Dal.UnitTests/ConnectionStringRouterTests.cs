@@ -1,4 +1,5 @@
 using JobScheduler.Dal.Connections;
+using JobScheduler.Dal.Consistency;
 using Microsoft.Data.SqlClient;
 
 namespace JobScheduler.Dal.UnitTests;
@@ -129,8 +130,8 @@ public class ConnectionStringRouterTests
     }
 
     [Theory]
-    [InlineData(ReadConsistency.Strong, DbRole.ReadWrite)]
-    [InlineData(ReadConsistency.Eventual, DbRole.ReadOnly)]
-    public void ReadConsistency_MapsToRole(ReadConsistency consistency, DbRole expected) =>
-        Assert.Equal(expected, consistency.ToRole());
+    [InlineData(ConsistencyLevel.Strong, DbRole.ReadWrite)]
+    [InlineData(ConsistencyLevel.Eventual, DbRole.ReadOnly)]
+    public void ConsistencyLevel_MapsToRole(ConsistencyLevel consistency, DbRole expected) =>
+        Assert.Equal(expected, ConsistencyResolver.ResolveUntracked(consistency, DbRole.ReadOnly).Role);
 }

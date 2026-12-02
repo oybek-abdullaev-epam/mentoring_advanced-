@@ -1,6 +1,7 @@
 using Dapper;
 using JobScheduler.Dal.Common;
 using JobScheduler.Dal.Connections;
+using JobScheduler.Dal.Consistency;
 using JobScheduler.Dal.Sharding;
 using Microsoft.Data.SqlClient;
 using Microsoft.Extensions.Logging;
@@ -90,10 +91,13 @@ public sealed class JobScheduleSnapshotRepository(IShardedSqlConnectionFactory c
         return result;
     }
 
-    public async Task<JobScheduleSnapshot?> GetAsync(Guid jobId, ReadConsistency consistency = ReadConsistency.Eventual, CancellationToken ct = default)
+    public async Task<JobScheduleSnapshot?> GetAsync(Guid jobId, ConsistencyLevel consistency, CancellationToken ct = default)
     {
+        var decision = ConsistencyResolver.ResolveUntracked(consistency, DbRole.ReadOnly);
+        var role = decision.Role;
+        ConsistencyLog.Decision(logger, nameof(GetAsync), decision);
+
         var route = connections.Resolve(jobId);
-        var role = consistency.ToRole();
         var snapshot = await connections.ForShard(route.ShardId).ExecuteAsync(role,
             (connection, _, token) => connection.QuerySingleOrDefaultAsync<JobScheduleSnapshot>(new CommandDefinition(GetSql, new { JobId = jobId }, cancellationToken: token)),
             ct).ConfigureAwait(false);
