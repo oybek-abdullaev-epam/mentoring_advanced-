@@ -19,7 +19,7 @@ internal sealed class SchedulerService(
         }
 
         var settings = options.Value;
-        return await runs.ClaimDueJobsAsync(shardId, timeProvider.GetUtcNow().UtcDateTime, settings.ClaimBatchSize, settings.RunLease, ct)
+        return await runs.ClaimDueJobsAsync(shardId, timeProvider.GetUtcNow().UtcDateTime, settings.LookAhead, settings.ClaimBatchSize, settings.RunLease, ct)
             .ConfigureAwait(false);
     }
 

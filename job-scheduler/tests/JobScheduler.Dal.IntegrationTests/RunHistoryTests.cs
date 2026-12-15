@@ -21,7 +21,7 @@ public class RunHistoryTests(AzureSqlFixture fixture, ITestOutputHelper output) 
         // One-minute recurrence: claims one minute apart produce three consecutive windows.
         for (var minute = 0; minute < 3; minute++)
         {
-            await Fixture.Runs.ClaimDueJobsAsync(Fixture.Shards.Resolve(snapshot.JobId).ShardId, now.AddMinutes(minute), 100, TimeSpan.FromMinutes(5), Ct);
+            await Fixture.Runs.ClaimDueJobsAsync(Fixture.Shards.Resolve(snapshot.JobId).ShardId, now.AddMinutes(minute), TimeSpan.Zero, 100, TimeSpan.FromMinutes(5), Ct);
         }
 
         var (history, elapsed) = await Polling.UntilAsync<IReadOnlyList<JobRunView>>(

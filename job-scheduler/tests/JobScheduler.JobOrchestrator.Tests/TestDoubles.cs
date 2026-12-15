@@ -12,7 +12,7 @@ internal static class Doubles
     public static IJobRunRepository RunRepository()
     {
         var runs = Substitute.For<IJobRunRepository>();
-        runs.ClaimDueJobsAsync(default, default, default, default, default).ReturnsForAnyArgs<IReadOnlyList<ClaimedRun>>([]);
+        runs.ClaimDueJobsAsync(default, default, default, default, default, default).ReturnsForAnyArgs<IReadOnlyList<ClaimedRun>>([]);
         runs.GetOverdueRunsAsync(default, default, default).ReturnsForAnyArgs<IReadOnlyList<JobRunView>>([]);
         runs.GetRunHistoryAsync(default, default, default).ReturnsForAnyArgs<IReadOnlyList<JobRunView>>([]);
         runs.TryUpdateStatusAsync(default, default, default, default, default, default).ReturnsForAnyArgs(true);

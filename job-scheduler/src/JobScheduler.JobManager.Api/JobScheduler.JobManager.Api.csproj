@@ -8,5 +8,9 @@
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="../JobScheduler.JobManager/JobScheduler.JobManager.csproj" />
+    <ProjectReference Include="../JobScheduler.Messaging/JobScheduler.Messaging.csproj" />
+  </ItemGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="JobScheduler.JobManager.Tests" />
   </ItemGroup>
 </Project>

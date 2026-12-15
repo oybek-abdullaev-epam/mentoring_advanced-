@@ -54,8 +54,8 @@ public class ShardingTests(AzureSqlFixture fixture, ITestOutputHelper output) : 
         var secondShard = Fixture.Shards.Resolve(second.JobId).ShardId;
         Assert.NotEqual(firstShard, secondShard);
 
-        var claimedOnFirst = await Fixture.Runs.ClaimDueJobsAsync(firstShard, now, 100, Lease, Ct);
-        var claimedOnSecond = await Fixture.Runs.ClaimDueJobsAsync(secondShard, now, 100, Lease, Ct);
+        var claimedOnFirst = await Fixture.Runs.ClaimDueJobsAsync(firstShard, now, TimeSpan.Zero, 100, Lease, Ct);
+        var claimedOnSecond = await Fixture.Runs.ClaimDueJobsAsync(secondShard, now, TimeSpan.Zero, 100, Lease, Ct);
 
         Assert.Single(claimedOnFirst, c => c.JobId == first.JobId);
         Assert.DoesNotContain(claimedOnFirst, c => c.JobId == second.JobId);
@@ -125,7 +125,7 @@ public class ShardingTests(AzureSqlFixture fixture, ITestOutputHelper output) : 
         // One-minute recurrence: claims one minute apart produce two windows.
         for (var minute = 0; minute < 2; minute++)
         {
-            await Fixture.Runs.ClaimDueJobsAsync(shardId, now.AddMinutes(minute), 100, Lease, Ct);
+            await Fixture.Runs.ClaimDueJobsAsync(shardId, now.AddMinutes(minute), TimeSpan.Zero, 100, Lease, Ct);
         }
 
         var (history, elapsed) = await Polling.UntilAsync<IReadOnlyList<JobRunView>>(
@@ -146,7 +146,7 @@ public class ShardingTests(AzureSqlFixture fixture, ITestOutputHelper output) : 
         RequireTwoShards();
 
         await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() =>
-            Fixture.Runs.ClaimDueJobsAsync(99, Builders.SyntheticNow(), 100, Lease, Ct));
+            Fixture.Runs.ClaimDueJobsAsync(99, Builders.SyntheticNow(), TimeSpan.Zero, 100, Lease, Ct));
     }
 
     private void RequireTwoShards()
@@ -168,7 +168,7 @@ public class ShardingTests(AzureSqlFixture fixture, ITestOutputHelper output) : 
     private async Task<ClaimedRun> ClaimOnOwnShardAsync(JobScheduleSnapshot snapshot, DateTime now)
     {
         await SeedAsync(snapshot);
-        var claimed = await Fixture.Runs.ClaimDueJobsAsync(Fixture.Shards.Resolve(snapshot.JobId).ShardId, now, 100, Lease, Ct);
+        var claimed = await Fixture.Runs.ClaimDueJobsAsync(Fixture.Shards.Resolve(snapshot.JobId).ShardId, now, TimeSpan.Zero, 100, Lease, Ct);
         return Assert.Single(claimed, c => c.JobId == snapshot.JobId);
     }
 }

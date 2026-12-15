@@ -1,0 +1,11 @@
+**/bin
+**/obj
+tests/
+infra/
+db/
+**/*.md
+.vs
+.idea
+.git
+TestResults
+*.user

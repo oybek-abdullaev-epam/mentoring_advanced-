@@ -78,11 +78,11 @@ public sealed class SnapshotAndSchedulerServiceTests
     public async Task Claim_PassesTheOptions_AndTheFakeTime()
     {
         var runs = Doubles.RunRepository();
-        var options = new OrchestratorOptions { ClaimBatchSize = 7, RunLease = TimeSpan.FromMinutes(2) };
+        var options = new OrchestratorOptions { ClaimBatchSize = 7, RunLease = TimeSpan.FromMinutes(2), LookAhead = TimeSpan.FromSeconds(30) };
 
         await Scheduler(runs, options).ClaimAsync(1, TestContext.Current.CancellationToken);
 
-        await runs.Received(1).ClaimDueJobsAsync(1, Now.UtcDateTime, 7, TimeSpan.FromMinutes(2), Arg.Any<CancellationToken>());
+        await runs.Received(1).ClaimDueJobsAsync(1, Now.UtcDateTime, TimeSpan.FromSeconds(30), 7, TimeSpan.FromMinutes(2), Arg.Any<CancellationToken>());
     }
 
     [Fact]
@@ -123,6 +123,34 @@ public sealed class SnapshotAndSchedulerServiceTests
         Assert.Throws<OptionsValidationException>(() => provider.GetRequiredService<IOptions<OrchestratorOptions>>().Value);
     }
 
+    [Theory]
+    [InlineData("LookAhead", "-00:00:01")]
+    [InlineData("LookAhead", "00:10:01")]
+    [InlineData("ClaimInterval", "00:00:00")]
+    [InlineData("ClaimInterval", "-00:00:05")]
+    public void Options_LookAheadAndClaimInterval_OutOfRange_FailWhenRead(string key, string value)
+    {
+        var configuration = new ConfigurationBuilder()
+            .AddInMemoryCollection(new Dictionary<string, string?> { [$"JobOrchestrator:Scheduler:{key}"] = value })
+            .Build();
+        using var provider = new ServiceCollection().AddJobOrchestrator(configuration).BuildServiceProvider();
+
+        Assert.Throws<OptionsValidationException>(() => provider.GetRequiredService<IOptions<OrchestratorOptions>>().Value);
+    }
+
+    [Theory]
+    [InlineData("00:00:00")]
+    [InlineData("00:10:00")]
+    public void Options_LookAhead_AtTheBounds_IsValid(string value)
+    {
+        var configuration = new ConfigurationBuilder()
+            .AddInMemoryCollection(new Dictionary<string, string?> { ["JobOrchestrator:Scheduler:LookAhead"] = value })
+            .Build();
+        using var provider = new ServiceCollection().AddJobOrchestrator(configuration).BuildServiceProvider();
+
+        Assert.Equal(TimeSpan.Parse(value), provider.GetRequiredService<IOptions<OrchestratorOptions>>().Value.LookAhead);
+    }
+
     [Fact]
     public void Options_Defaults_AreValid()
     {
@@ -133,5 +161,7 @@ public sealed class SnapshotAndSchedulerServiceTests
 
         Assert.Equal(100, options.ClaimBatchSize);
         Assert.Equal(TimeSpan.FromMinutes(5), options.RunLease);
+        Assert.Equal(TimeSpan.FromMinutes(1), options.LookAhead);
+        Assert.Equal(TimeSpan.FromSeconds(5), options.ClaimInterval);
     }
 }

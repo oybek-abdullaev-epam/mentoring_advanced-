@@ -35,8 +35,8 @@ public class ClaimTests(AzureSqlFixture fixture, ITestOutputHelper output) : Int
         var shardId = Fixture.Shards.Resolve(snapshot.JobId).ShardId;
 
         var results = await Task.WhenAll(
-            Fixture.Runs.ClaimDueJobsAsync(shardId, now, BatchSize, Lease, Ct),
-            Fixture.Runs.ClaimDueJobsAsync(shardId, now, BatchSize, Lease, Ct));
+            Fixture.Runs.ClaimDueJobsAsync(shardId, now, TimeSpan.Zero, BatchSize, Lease, Ct),
+            Fixture.Runs.ClaimDueJobsAsync(shardId, now, TimeSpan.Zero, BatchSize, Lease, Ct));
 
         Assert.Single(results.SelectMany(r => r), c => c.JobId == snapshot.JobId);
         Assert.Equal(1, await PrimaryDb.ScalarAsync<JobOrchestratorDb, int>(
@@ -181,8 +181,112 @@ public class ClaimTests(AzureSqlFixture fixture, ITestOutputHelper output) : Int
         Assert.NotNull(run.FinishedAt);
         Assert.Contains(first.RunId.ToString(), run.ErrorSummary, StringComparison.OrdinalIgnoreCase);
 
-        Assert.Empty(await PrimaryDb.QueryAsync<JobOrchestratorDb, RunOutboxMessage>(
+        var message = Assert.Single(await PrimaryDb.QueryAsync<JobOrchestratorDb, RunOutboxMessage>(
             Fixture.ShardFor(snapshot.JobId), RunOutboxSql, new { second.RunId }, Ct));
+        Assert.Equal(RunOutboxEventType.NotifyFailure, message.EventType);
+        Assert.Equal(now.AddMinutes(1), message.ScheduledEnqueueAt);
+        Assert.Null(message.ProcessedAt);
+
+        var payload = JsonSerializer.Deserialize<JobRunFailedPayload>(message.Payload, Json.Default);
+        Assert.NotNull(payload);
+        Assert.Equal(second.RunId, payload.RunId);
+        Assert.Equal(snapshot.JobId, payload.JobId);
+        Assert.Equal(snapshot.UserId, payload.UserId);
+        Assert.Equal(second.ScheduledFor, payload.ScheduledFor);
+        Assert.Equal(JobRunStatus.LockFailed, payload.Status);
+        Assert.Equal(run.ErrorSummary, payload.ErrorSummary);
+        Assert.Equal(now.AddMinutes(1), payload.OccurredAt);
+    }
+
+    [Fact]
+    public async Task Claim_LookAhead_ClaimsEarly_WithDeadlineFromScheduledFor()
+    {
+        Assert.SkipWhen(Fixture.NotConfigured, AzureSqlFixture.NotConfiguredMessage);
+
+        var now = Builders.SyntheticNow();
+        var snapshot = await SeedAsync(Builders.DueSnapshot(now) with { NextRunAt = now.AddSeconds(30) });
+
+        var claimed = Assert.Single(await ClaimAsync(now, TimeSpan.FromSeconds(60), snapshot.JobId));
+
+        Assert.Equal(JobRunStatus.Pending, claimed.Status);
+        Assert.Equal(snapshot.NextRunAt, claimed.ScheduledFor);
+
+        var run = await Fixture.Runs.GetRunAsync(claimed.Key, ConsistencyLevel.Strong, Ct);
+        Assert.Equal(claimed.ScheduledFor + Lease, run?.Deadline);
+
+        var message = Assert.Single(await PrimaryDb.QueryAsync<JobOrchestratorDb, RunOutboxMessage>(
+            Fixture.ShardFor(snapshot.JobId), RunOutboxSql, new { claimed.RunId }, Ct));
+        Assert.Equal(RunOutboxEventType.ExecuteJob, message.EventType);
+        Assert.Equal(snapshot.NextRunAt, message.ScheduledEnqueueAt);
+    }
+
+    [Fact]
+    public async Task Claim_LookAhead_ShorterThanDistance_NotClaimed()
+    {
+        Assert.SkipWhen(Fixture.NotConfigured, AzureSqlFixture.NotConfiguredMessage);
+
+        var now = Builders.SyntheticNow();
+        var snapshot = await SeedAsync(Builders.DueSnapshot(now) with { NextRunAt = now.AddSeconds(30) });
+
+        Assert.Empty(await ClaimAsync(now, TimeSpan.FromSeconds(10), snapshot.JobId));
+
+        var stored = await Fixture.Snapshots.GetAsync(snapshot.JobId, ConsistencyLevel.Strong, Ct);
+        Assert.Equal(snapshot.NextRunAt, stored?.NextRunAt);
+    }
+
+    [Fact]
+    public async Task Claim_LookAhead_Singleton_LockFree_ClaimsEarlyAndTakesLock()
+    {
+        Assert.SkipWhen(Fixture.NotConfigured, AzureSqlFixture.NotConfiguredMessage);
+
+        var now = Builders.SyntheticNow();
+        var snapshot = await SeedAsync(Builders.DueSnapshot(now, ConcurrencyMode.Singleton) with { NextRunAt = now.AddSeconds(30) });
+
+        var claimed = Assert.Single(await ClaimAsync(now, TimeSpan.FromSeconds(60), snapshot.JobId));
+
+        Assert.Equal(JobRunStatus.Pending, claimed.Status);
+        var run = await Fixture.Runs.GetRunAsync(claimed.Key, ConsistencyLevel.Strong, Ct);
+        var stored = await Fixture.Snapshots.GetAsync(snapshot.JobId, ConsistencyLevel.Strong, Ct);
+        Assert.Equal(claimed.RunId, stored?.CurrentRunId);
+        Assert.NotNull(run?.Deadline);
+        Assert.Equal(run.Deadline, stored?.LockedUntil);
+    }
+
+    [Fact]
+    public async Task Claim_LookAhead_Singleton_LockHeld_NotClaimedEarly()
+    {
+        Assert.SkipWhen(Fixture.NotConfigured, AzureSqlFixture.NotConfiguredMessage);
+
+        var now = Builders.SyntheticNow();
+        var snapshot = await SeedAsync(Builders.DueSnapshot(now, ConcurrencyMode.Singleton));
+        var first = Assert.Single(await ClaimAsync(now, snapshot.JobId));
+        var afterFirst = await Fixture.Snapshots.GetAsync(snapshot.JobId, ConsistencyLevel.Strong, Ct);
+        Assert.NotNull(afterFirst);
+        Assert.True(afterFirst.NextRunAt > now);
+
+        // The next window is inside the look-ahead, but the first run still holds the lock.
+        Assert.Empty(await ClaimAsync(now, TimeSpan.FromMinutes(5), snapshot.JobId));
+
+        var stored = await Fixture.Snapshots.GetAsync(snapshot.JobId, ConsistencyLevel.Strong, Ct);
+        Assert.Equal(afterFirst.NextRunAt, stored?.NextRunAt);
+        Assert.Equal(first.RunId, stored?.CurrentRunId);
+        Assert.Equal(1, await PrimaryDb.ScalarAsync<JobOrchestratorDb, int>(
+            Fixture.ShardFor(snapshot.JobId), RunCountSql, new { snapshot.JobId }, Ct));
+    }
+
+    [Fact]
+    public async Task Claim_MissedSlot_DeadlineIsNotInThePast()
+    {
+        Assert.SkipWhen(Fixture.NotConfigured, AzureSqlFixture.NotConfiguredMessage);
+
+        var now = Builders.SyntheticNow();
+        var snapshot = await SeedAsync(Builders.DueSnapshot(now) with { NextRunAt = now.AddHours(-1) });
+
+        var claimed = Assert.Single(await ClaimAsync(now, snapshot.JobId));
+
+        Assert.Equal(snapshot.NextRunAt, claimed.ScheduledFor);
+        var run = await Fixture.Runs.GetRunAsync(claimed.Key, ConsistencyLevel.Strong, Ct);
+        Assert.Equal(now + Lease, run?.Deadline);
     }
 
     [Fact]
@@ -219,7 +323,10 @@ public class ClaimTests(AzureSqlFixture fixture, ITestOutputHelper output) : Int
 
     // Other due rows in the same synthetic window may be claimed too; tests look only at their own job.
     private async Task<IReadOnlyList<ClaimedRun>> ClaimAsync(DateTime now, Guid jobId) =>
-        [.. (await Fixture.Runs.ClaimDueJobsAsync(Fixture.Shards.Resolve(jobId).ShardId, now, BatchSize, Lease, Ct)).Where(c => c.JobId == jobId)];
+        [.. (await Fixture.Runs.ClaimDueJobsAsync(Fixture.Shards.Resolve(jobId).ShardId, now, TimeSpan.Zero, BatchSize, Lease, Ct)).Where(c => c.JobId == jobId)];
+
+    private async Task<IReadOnlyList<ClaimedRun>> ClaimAsync(DateTime now, TimeSpan lookAhead, Guid jobId) =>
+        [.. (await Fixture.Runs.ClaimDueJobsAsync(Fixture.Shards.Resolve(jobId).ShardId, now, lookAhead, BatchSize, Lease, Ct)).Where(c => c.JobId == jobId)];
 
     // Two jobs that may sit on different shards: claim each one's own shard and return what was claimed.
     private async Task<IReadOnlyList<ClaimedRun>> ClaimAsync(DateTime now, params Guid[] jobIds)
@@ -227,7 +334,7 @@ public class ClaimTests(AzureSqlFixture fixture, ITestOutputHelper output) : Int
         var claimed = new List<ClaimedRun>();
         foreach (var shardId in jobIds.Select(id => Fixture.Shards.Resolve(id).ShardId).Distinct())
         {
-            claimed.AddRange(await Fixture.Runs.ClaimDueJobsAsync(shardId, now, BatchSize, Lease, Ct));
+            claimed.AddRange(await Fixture.Runs.ClaimDueJobsAsync(shardId, now, TimeSpan.Zero, BatchSize, Lease, Ct));
         }
 
         return claimed;

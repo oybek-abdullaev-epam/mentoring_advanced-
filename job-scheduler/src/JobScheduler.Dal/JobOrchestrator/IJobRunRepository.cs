@@ -6,14 +6,19 @@ namespace JobScheduler.Dal.JobOrchestrator;
 public interface IJobRunRepository
 {
     // Claims on one shard, so there is one claimer per shard. One primary transaction: picks due snapshots,
-    // advances them, takes Singleton locks and writes the runs plus their ExecuteJob outbox rows. Parallel claimers
-    // skip each other's rows and never claim the same one.
+    // advances them, takes Singleton locks and writes the runs plus their outbox rows (ExecuteJob, or NotifyFailure
+    // for a LockFailed run). Parallel claimers skip each other's rows and never claim the same one.
+    // The window is NextRunAt <= utcNow + lookAhead (zero: only runs due now). A Singleton ahead of its time is claimed
+    // early only when its lock is free or expired; once due it is always claimed, as LockFailed if the lock is held.
+    // Deadline = max(ScheduledFor, utcNow) + runLease.
     // After a transient error the transaction is re-run: the returned list may miss runs committed by an attempt
     // whose acknowledgement was lost. The run outbox is the record of what was claimed, not this list.
-    Task<IReadOnlyList<ClaimedRun>> ClaimDueJobsAsync(int shardId, DateTime utcNow, int batchSize, TimeSpan runLease, CancellationToken ct);
+    Task<IReadOnlyList<ClaimedRun>> ClaimDueJobsAsync(int shardId, DateTime utcNow, TimeSpan lookAhead, int batchSize, TimeSpan runLease, CancellationToken ct);
 
     // The RunKey routes the call to the job's shard and to the run's partition. Compare-and-set: false means someone
     // else moved the run to a status other than next. True also when the run is already in next, so repeating the call is a success.
+    // Moving a run to Failed or TimedOut also enqueues a NotifyFailure outbox row in the same transaction; a repeated
+    // call that finds the run already there writes nothing more.
     Task<bool> TryUpdateStatusAsync(RunKey run, JobRunStatus expected, JobRunStatus next, DateTime utcNow, string? errorSummary, CancellationToken ct);
 
     // Only the run that owns the lock can clear it. Releasing a lock that runId no longer holds is a no-op.

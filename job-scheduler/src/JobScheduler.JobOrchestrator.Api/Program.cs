@@ -3,6 +3,8 @@ using JobScheduler.Dal.DependencyInjection;
 using JobScheduler.JobOrchestrator;
 using JobScheduler.JobOrchestrator.Api;
 using JobScheduler.JobOrchestrator.Api.Endpoints;
+using JobScheduler.JobOrchestrator.Api.Workers;
+using JobScheduler.Messaging;
 
 var builder = WebApplication.CreateBuilder(args);
 
@@ -16,6 +18,8 @@ builder.Logging.AddSimpleConsole(o =>
 
 builder.Services.AddJobSchedulerDal(builder.Configuration);
 builder.Services.AddJobOrchestrator(builder.Configuration);
+builder.Services.AddJobSchedulerMessaging(builder.Configuration);
+builder.Services.AddOrchestratorWorkers(builder.Configuration);
 builder.Services.AddOpenApi();
 builder.Services.AddProblemDetails();
 builder.Services.AddExceptionHandler<OrchestratorExceptionHandler>();

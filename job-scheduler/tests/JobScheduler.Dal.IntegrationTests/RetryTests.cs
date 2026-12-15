@@ -23,6 +23,11 @@ public class RetryTests(AzureSqlFixture fixture, ITestOutputHelper output) : Int
                (SELECT COUNT(*) FROM dbo.JobRunOutbox o JOIN dbo.JobRun r ON r.Id = o.RunId WHERE r.JobId = @JobId);
         """;
 
+    private const string FailureOutboxSql = """
+        SELECT Id, RunId, EventType, Payload, ScheduledEnqueueAt, CreatedAt, ProcessedAt, Attempts
+        FROM dbo.JobRunOutbox WHERE RunId = @RunId;
+        """;
+
     private JobRepository RetryingJobs() =>
         new(
             new CommitThenFailConnectionFactory<JobDetailsDb>(Fixture.JobDetailsConnections),
@@ -97,6 +102,24 @@ public class RetryTests(AzureSqlFixture fixture, ITestOutputHelper output) : Int
     }
 
     [Fact]
+    public async Task Retry_TryUpdateStatus_Failed_AfterCommittedAttempt_OneOutboxRow()
+    {
+        Assert.SkipWhen(Fixture.NotConfigured, AzureSqlFixture.NotConfiguredMessage);
+
+        var now = Builders.SyntheticNow();
+        var run = await ClaimAsync(now, ConcurrencyMode.Concurrent);
+        Assert.True(await Fixture.Runs.TryUpdateStatusAsync(run.Key, JobRunStatus.Pending, JobRunStatus.Running, now.AddSeconds(1), null, Ct));
+
+        Assert.True(await RetryingRuns().TryUpdateStatusAsync(run.Key, JobRunStatus.Running, JobRunStatus.Failed, now.AddSeconds(2), "boom", Ct));
+
+        var stored = await Fixture.Runs.GetRunAsync(run.Key, ConsistencyLevel.Strong, Ct);
+        Assert.Equal(JobRunStatus.Failed, stored?.Status);
+        var rows = await PrimaryDb.QueryAsync<JobOrchestratorDb, RunOutboxMessage>(
+            Fixture.ShardFor(run.JobId), FailureOutboxSql, new { run.RunId }, Ct);
+        Assert.Equal(RunOutboxEventType.NotifyFailure, Assert.Single(rows).EventType);
+    }
+
+    [Fact]
     public async Task Retry_ReleaseLock_AfterCommittedAttempt_LockReleased()
     {
         Assert.SkipWhen(Fixture.NotConfigured, AzureSqlFixture.NotConfiguredMessage);
@@ -120,7 +143,7 @@ public class RetryTests(AzureSqlFixture fixture, ITestOutputHelper output) : Int
         await Fixture.Snapshots.UpsertAsync(snapshot, Ct);
 
         // The retried claim returns the next due batch, so the list may not contain this job: the rows are the record.
-        await RetryingRuns().ClaimDueJobsAsync(Fixture.Shards.Resolve(snapshot.JobId).ShardId, now, 100, Lease, Ct);
+        await RetryingRuns().ClaimDueJobsAsync(Fixture.Shards.Resolve(snapshot.JobId).ShardId, now, TimeSpan.Zero, 100, Lease, Ct);
 
         var counts = (await PrimaryDb.QueryAsync<JobOrchestratorDb, (int Runs, int Outbox)>(
             Fixture.ShardFor(snapshot.JobId), RunCountsSql, new { snapshot.JobId }, Ct)).Single();
@@ -133,7 +156,7 @@ public class RetryTests(AzureSqlFixture fixture, ITestOutputHelper output) : Int
         Cleaner.TrackSnapshot(snapshot.JobId);
         await Fixture.Snapshots.UpsertAsync(snapshot, Ct);
 
-        var claimed = await Fixture.Runs.ClaimDueJobsAsync(Fixture.Shards.Resolve(snapshot.JobId).ShardId, now, 100, Lease, Ct);
+        var claimed = await Fixture.Runs.ClaimDueJobsAsync(Fixture.Shards.Resolve(snapshot.JobId).ShardId, now, TimeSpan.Zero, 100, Lease, Ct);
         return Assert.Single(claimed, c => c.JobId == snapshot.JobId);
     }
 }

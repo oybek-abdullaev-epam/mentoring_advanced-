@@ -36,6 +36,9 @@ public sealed class RunServiceTests
     private IEnumerable<(JobRunStatus Expected, JobRunStatus Next)> Updates() =>
         _repository.ReceivedArgs(nameof(IJobRunRepository.TryUpdateStatusAsync)).Select(args => ((JobRunStatus)args[1]!, (JobRunStatus)args[2]!));
 
+    private IEnumerable<DateTime> UpdateTimes() =>
+        _repository.ReceivedArgs(nameof(IJobRunRepository.TryUpdateStatusAsync)).Select(args => (DateTime)args[3]!);
+
     private IEnumerable<(Guid JobId, Guid RunId)> Releases() =>
         _repository.ReceivedArgs(nameof(IJobRunRepository.ReleaseLockAsync)).Select(args => ((Guid)args[0]!, (Guid)args[1]!));
 
@@ -44,7 +47,7 @@ public sealed class RunServiceTests
     {
         var key = GivenRun(JobRunStatus.Pending);
 
-        await _service.ReportStatusAsync(key, JobRunStatus.Running, null, TestContext.Current.CancellationToken);
+        await _service.ReportStatusAsync(key, JobRunStatus.Running, null, null, TestContext.Current.CancellationToken);
 
         await _repository.Received(1).GetRunAsync(key, ConsistencyLevel.Strong, Arg.Any<CancellationToken>());
         Assert.Equal([nameof(IJobRunRepository.GetRunAsync), nameof(IJobRunRepository.TryUpdateStatusAsync)], _repository.CallNames());
@@ -55,7 +58,7 @@ public sealed class RunServiceTests
     {
         var key = GivenRun(JobRunStatus.Running);
 
-        await _service.ReportStatusAsync(key, JobRunStatus.Failed, "boom", TestContext.Current.CancellationToken);
+        await _service.ReportStatusAsync(key, JobRunStatus.Failed, "boom", null, TestContext.Current.CancellationToken);
 
         await _repository.Received(1).TryUpdateStatusAsync(key, JobRunStatus.Running, JobRunStatus.Failed, Arg.Any<DateTime>(), "boom", Arg.Any<CancellationToken>());
     }
@@ -63,7 +66,7 @@ public sealed class RunServiceTests
     [Fact]
     public async Task ReportStatus_UnknownRun_ReturnsNotFound_WithoutWriting()
     {
-        var result = await _service.ReportStatusAsync(Runs.Key(), JobRunStatus.Running, null, TestContext.Current.CancellationToken);
+        var result = await _service.ReportStatusAsync(Runs.Key(), JobRunStatus.Running, null, null, TestContext.Current.CancellationToken);
 
         Assert.Equal(StatusReportOutcome.NotFound, result.Outcome);
         Assert.Empty(Updates());
@@ -78,7 +81,7 @@ public sealed class RunServiceTests
     {
         var key = GivenRun(current);
 
-        var result = await _service.ReportStatusAsync(key, next, null, TestContext.Current.CancellationToken);
+        var result = await _service.ReportStatusAsync(key, next, null, null, TestContext.Current.CancellationToken);
 
         Assert.Equal(StatusReportOutcome.InvalidTransition, result.Outcome);
         Assert.Equal(current, result.Current);
@@ -95,7 +98,7 @@ public sealed class RunServiceTests
     {
         var key = GivenRun(JobRunStatus.Running);
 
-        var result = await _service.ReportStatusAsync(key, terminal, null, TestContext.Current.CancellationToken);
+        var result = await _service.ReportStatusAsync(key, terminal, null, null, TestContext.Current.CancellationToken);
 
         Assert.Equal(StatusReportOutcome.Updated, result.Outcome);
         Assert.Equal(terminal, result.Current);
@@ -107,7 +110,7 @@ public sealed class RunServiceTests
     {
         var key = GivenRun(JobRunStatus.Pending);
 
-        var result = await _service.ReportStatusAsync(key, JobRunStatus.Running, null, TestContext.Current.CancellationToken);
+        var result = await _service.ReportStatusAsync(key, JobRunStatus.Running, null, null, TestContext.Current.CancellationToken);
 
         Assert.Equal(StatusReportOutcome.Updated, result.Outcome);
         Assert.Empty(Releases());
@@ -119,7 +122,7 @@ public sealed class RunServiceTests
         var key = GivenRun(JobRunStatus.Pending, JobRunStatus.TimedOut);
         GivenUpdateResult(_ => false);
 
-        var result = await _service.ReportStatusAsync(key, JobRunStatus.Running, null, TestContext.Current.CancellationToken);
+        var result = await _service.ReportStatusAsync(key, JobRunStatus.Running, null, null, TestContext.Current.CancellationToken);
 
         Assert.Equal(StatusReportOutcome.Conflict, result.Outcome);
         Assert.Equal(JobRunStatus.TimedOut, result.Current);
@@ -132,7 +135,7 @@ public sealed class RunServiceTests
     {
         var key = GivenRun(JobRunStatus.Running);
 
-        var result = await _service.ReportStatusAsync(key, JobRunStatus.Running, null, TestContext.Current.CancellationToken);
+        var result = await _service.ReportStatusAsync(key, JobRunStatus.Running, null, null, TestContext.Current.CancellationToken);
 
         Assert.Equal(StatusReportOutcome.AlreadyInState, result.Outcome);
         Assert.Empty(Updates());
@@ -144,11 +147,194 @@ public sealed class RunServiceTests
     {
         var key = GivenRun(JobRunStatus.Succeeded);
 
-        var result = await _service.ReportStatusAsync(key, JobRunStatus.Succeeded, null, TestContext.Current.CancellationToken);
+        var result = await _service.ReportStatusAsync(key, JobRunStatus.Succeeded, null, null, TestContext.Current.CancellationToken);
 
         Assert.Equal(StatusReportOutcome.AlreadyInState, result.Outcome);
         Assert.Empty(Updates());
         Assert.Equal([(key.JobId, key.RunId)], Releases());
+    }
+
+    private static readonly DateTime StartedAt = new(2030, 1, 1, 11, 0, 0, DateTimeKind.Utc);
+    private static readonly DateTime FinishedAt = new(2030, 1, 1, 11, 0, 5, DateTimeKind.Utc);
+
+    [Fact]
+    public async Task ReportStatus_WithOccurredAt_StampsThatTime()
+    {
+        var key = GivenRun(JobRunStatus.Pending);
+
+        await _service.ReportStatusAsync(key, JobRunStatus.Running, null, StartedAt, TestContext.Current.CancellationToken);
+
+        Assert.Equal([StartedAt], UpdateTimes());
+    }
+
+    [Fact]
+    public async Task ReportStatus_WithoutOccurredAt_StampsNow()
+    {
+        var key = GivenRun(JobRunStatus.Pending);
+
+        await _service.ReportStatusAsync(key, JobRunStatus.Running, null, null, TestContext.Current.CancellationToken);
+
+        Assert.Equal([_time.GetUtcNow().UtcDateTime], UpdateTimes());
+    }
+
+    [Fact]
+    public async Task ApplyStatusEvent_Running_OnPending_Applies()
+    {
+        var key = GivenRun(JobRunStatus.Pending);
+
+        var outcome = await _service.ApplyStatusEventAsync(key, JobRunStatus.Running, StartedAt, null, null, TestContext.Current.CancellationToken);
+
+        Assert.Equal(StatusEventOutcome.Applied, outcome);
+        Assert.Equal([(JobRunStatus.Pending, JobRunStatus.Running)], Updates());
+        Assert.Equal([StartedAt], UpdateTimes());
+        Assert.Empty(Releases());
+    }
+
+    [Fact]
+    public async Task ApplyStatusEvent_Running_OnRunning_IsAlreadyApplied()
+    {
+        var key = GivenRun(JobRunStatus.Running);
+
+        var outcome = await _service.ApplyStatusEventAsync(key, JobRunStatus.Running, StartedAt, null, null, TestContext.Current.CancellationToken);
+
+        Assert.Equal(StatusEventOutcome.AlreadyApplied, outcome);
+        Assert.Empty(Updates());
+    }
+
+    [Fact]
+    public async Task ApplyStatusEvent_Running_OnSucceeded_IsLate()
+    {
+        var key = GivenRun(JobRunStatus.Succeeded);
+
+        var outcome = await _service.ApplyStatusEventAsync(key, JobRunStatus.Running, StartedAt, null, null, TestContext.Current.CancellationToken);
+
+        Assert.Equal(StatusEventOutcome.Late, outcome);
+        Assert.Empty(Updates());
+    }
+
+    [Fact]
+    public async Task ApplyStatusEvent_Succeeded_OnPending_MovesThroughRunning()
+    {
+        var key = GivenRun(JobRunStatus.Pending, JobRunStatus.Running);
+
+        var outcome = await _service.ApplyStatusEventAsync(key, JobRunStatus.Succeeded, StartedAt, FinishedAt, null, TestContext.Current.CancellationToken);
+
+        Assert.Equal(StatusEventOutcome.Applied, outcome);
+        Assert.Equal([(JobRunStatus.Pending, JobRunStatus.Running), (JobRunStatus.Running, JobRunStatus.Succeeded)], Updates());
+        Assert.Equal([StartedAt, FinishedAt], UpdateTimes());
+        Assert.Equal([(key.JobId, key.RunId)], Releases());
+    }
+
+    [Fact]
+    public async Task ApplyStatusEvent_Failed_OnRunning_PassesTheSummary()
+    {
+        var key = GivenRun(JobRunStatus.Running);
+
+        var outcome = await _service.ApplyStatusEventAsync(key, JobRunStatus.Failed, StartedAt, FinishedAt, "boom", TestContext.Current.CancellationToken);
+
+        Assert.Equal(StatusEventOutcome.Applied, outcome);
+        Assert.Equal([(JobRunStatus.Running, JobRunStatus.Failed)], Updates());
+        await _repository.Received(1).TryUpdateStatusAsync(key, JobRunStatus.Running, JobRunStatus.Failed, FinishedAt, "boom", Arg.Any<CancellationToken>());
+        Assert.Equal([(key.JobId, key.RunId)], Releases());
+    }
+
+    [Fact]
+    public async Task ApplyStatusEvent_Succeeded_Repeated_IsAlreadyApplied_AndReleasesTheLock()
+    {
+        var key = GivenRun(JobRunStatus.Succeeded);
+
+        var outcome = await _service.ApplyStatusEventAsync(key, JobRunStatus.Succeeded, StartedAt, FinishedAt, null, TestContext.Current.CancellationToken);
+
+        Assert.Equal(StatusEventOutcome.AlreadyApplied, outcome);
+        Assert.Empty(Updates());
+        Assert.Equal([(key.JobId, key.RunId)], Releases());
+    }
+
+    [Fact]
+    public async Task ApplyStatusEvent_Succeeded_OnTimedOut_IsLate()
+    {
+        var key = GivenRun(JobRunStatus.TimedOut);
+
+        var outcome = await _service.ApplyStatusEventAsync(key, JobRunStatus.Succeeded, StartedAt, FinishedAt, null, TestContext.Current.CancellationToken);
+
+        Assert.Equal(StatusEventOutcome.Late, outcome);
+        Assert.Empty(Updates());
+        Assert.Empty(Releases());
+    }
+
+    [Fact]
+    public async Task ApplyStatusEvent_ConflictInTheFirstStep_IsRetry()
+    {
+        var key = GivenRun(JobRunStatus.Pending, JobRunStatus.TimedOut);
+        GivenUpdateResult(_ => false);
+
+        var outcome = await _service.ApplyStatusEventAsync(key, JobRunStatus.Succeeded, StartedAt, FinishedAt, null, TestContext.Current.CancellationToken);
+
+        Assert.Equal(StatusEventOutcome.Retry, outcome);
+        Assert.Single(Updates());
+    }
+
+    [Fact]
+    public async Task ApplyStatusEvent_ConflictInTheSecondStep_IsRetry()
+    {
+        // Reads: step 1 sees Running, step 2 sees Running, then the re-read after the failed compare-and-set.
+        var key = GivenRun(JobRunStatus.Running, JobRunStatus.Running, JobRunStatus.TimedOut);
+        GivenUpdateResult(_ => false);
+
+        var outcome = await _service.ApplyStatusEventAsync(key, JobRunStatus.Succeeded, StartedAt, FinishedAt, null, TestContext.Current.CancellationToken);
+
+        Assert.Equal(StatusEventOutcome.Retry, outcome);
+        Assert.Equal([(JobRunStatus.Running, JobRunStatus.Succeeded)], Updates());
+    }
+
+    [Theory]
+    [InlineData(JobRunStatus.Running)]
+    [InlineData(JobRunStatus.Succeeded)]
+    public async Task ApplyStatusEvent_UnknownRun_IsNotFound(JobRunStatus status)
+    {
+        var outcome = await _service.ApplyStatusEventAsync(
+            Runs.Key(), status, StartedAt, status == JobRunStatus.Running ? null : FinishedAt, null, TestContext.Current.CancellationToken);
+
+        Assert.Equal(StatusEventOutcome.NotFound, outcome);
+        Assert.Empty(Updates());
+        Assert.Empty(Releases());
+    }
+
+    public static TheoryData<JobRunStatus, DateTimeKind, DateTime?, string> InvalidEvents => new()
+    {
+        { JobRunStatus.Cancelled, DateTimeKind.Utc, FinishedAt, "status" },
+        { JobRunStatus.Pending, DateTimeKind.Utc, null, "status" },
+        { JobRunStatus.Succeeded, DateTimeKind.Utc, null, "finishedAt" },
+        { JobRunStatus.Failed, DateTimeKind.Utc, null, "finishedAt" },
+        { JobRunStatus.Running, DateTimeKind.Local, null, "startedAt" },
+        { JobRunStatus.Running, DateTimeKind.Unspecified, null, "startedAt" },
+        { JobRunStatus.Succeeded, DateTimeKind.Utc, DateTime.SpecifyKind(FinishedAt, DateTimeKind.Unspecified), "finishedAt" },
+    };
+
+    [Theory]
+    [MemberData(nameof(InvalidEvents))]
+    public async Task ApplyStatusEvent_InvalidInput_IsAValidationError_WithoutTouchingTheRepository(
+        JobRunStatus status, DateTimeKind startedKind, DateTime? finishedAt, string field)
+    {
+        var key = Runs.Key();
+
+        var ex = await Assert.ThrowsAsync<OrchestratorValidationException>(() => _service.ApplyStatusEventAsync(
+            key, status, DateTime.SpecifyKind(StartedAt, startedKind), finishedAt, null, TestContext.Current.CancellationToken));
+
+        Assert.Contains(field, ex.Errors.Keys);
+        Assert.Empty(_repository.CallNames());
+    }
+
+    [Fact]
+    public async Task ApplyStatusEvent_NonUtcScheduledFor_IsAValidationError()
+    {
+        var key = Runs.Key() with { ScheduledFor = DateTime.SpecifyKind(Runs.ScheduledFor, DateTimeKind.Unspecified) };
+
+        var ex = await Assert.ThrowsAsync<OrchestratorValidationException>(() => _service.ApplyStatusEventAsync(
+            key, JobRunStatus.Running, StartedAt, null, null, TestContext.Current.CancellationToken));
+
+        Assert.Contains("scheduledFor", ex.Errors.Keys);
+        Assert.Empty(_repository.CallNames());
     }
 
     [Fact]
@@ -171,7 +357,7 @@ public sealed class RunServiceTests
     {
         var key = GivenRun(JobRunStatus.Pending);
 
-        await _service.ReportStatusAsync(key, JobRunStatus.Running, null, TestContext.Current.CancellationToken);
+        await _service.ReportStatusAsync(key, JobRunStatus.Running, null, null, TestContext.Current.CancellationToken);
 
         var entry = Assert.Single(_logger.Collector.GetSnapshot());
         Assert.Equal(3001, entry.Id.Id);
@@ -248,6 +434,17 @@ public sealed class RunServiceTests
         Assert.All(outcomes, e => Assert.Equal(LogLevel.Information, e.Level));
         Assert.Equal($"TimeOut run={applied.Id} result=TimedOut", outcomes[0].Message);
         Assert.Equal($"TimeOut run={stale.Id} result=Skipped", outcomes[1].Message);
+    }
+
+    [Fact]
+    public async Task TimeOut_StampsNow()
+    {
+        var overdue = Runs.View(Runs.Key(), JobRunStatus.Running);
+        _repository.GetOverdueRunsAsync(Arg.Any<DateTime>(), 100, Arg.Any<CancellationToken>()).Returns([overdue]);
+
+        await _service.TimeOutOverdueAsync(100, TestContext.Current.CancellationToken);
+
+        Assert.Equal([_time.GetUtcNow().UtcDateTime], UpdateTimes());
     }
 
     [Fact]

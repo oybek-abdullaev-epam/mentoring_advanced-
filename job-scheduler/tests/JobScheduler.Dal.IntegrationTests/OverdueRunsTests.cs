@@ -60,7 +60,7 @@ public class OverdueRunsTests(AzureSqlFixture fixture, ITestOutputHelper output)
         Cleaner.TrackSnapshot(snapshot.JobId);
         await Fixture.Snapshots.UpsertAsync(snapshot, Ct);
 
-        var claimed = await Fixture.Runs.ClaimDueJobsAsync(Fixture.Shards.Resolve(snapshot.JobId).ShardId, now, 100, Lease, Ct);
+        var claimed = await Fixture.Runs.ClaimDueJobsAsync(Fixture.Shards.Resolve(snapshot.JobId).ShardId, now, TimeSpan.Zero, 100, Lease, Ct);
         var run = Assert.Single(claimed, c => c.JobId == snapshot.JobId);
         Assert.Equal(JobRunStatus.Pending, run.Status);
         return run;

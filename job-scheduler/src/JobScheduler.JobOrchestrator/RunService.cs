@@ -10,7 +10,7 @@ internal sealed class RunService(IJobRunRepository runs, TimeProvider timeProvid
     private const int MaxHistoryTake = 500;
     private const int MaxOverdueLimit = 1000;
 
-    public async Task<StatusReportResult> ReportStatusAsync(RunKey run, JobRunStatus next, string? errorSummary, CancellationToken ct)
+    public async Task<StatusReportResult> ReportStatusAsync(RunKey run, JobRunStatus next, string? errorSummary, DateTime? occurredAt, CancellationToken ct)
     {
         var current = await ReadForDecisionAsync(run, nameof(ReportStatusAsync), ct).ConfigureAwait(false);
         if (current is null)
@@ -34,7 +34,7 @@ internal sealed class RunService(IJobRunRepository runs, TimeProvider timeProvid
             return new StatusReportResult(StatusReportOutcome.InvalidTransition, current.Status);
         }
 
-        var updated = await runs.TryUpdateStatusAsync(run, current.Status, next, Now(), errorSummary, ct).ConfigureAwait(false);
+        var updated = await runs.TryUpdateStatusAsync(run, current.Status, next, occurredAt ?? Now(), errorSummary, ct).ConfigureAwait(false);
         if (!updated)
         {
             var latest = await ReadForDecisionAsync(run, nameof(ReportStatusAsync), ct).ConfigureAwait(false);
@@ -49,6 +49,31 @@ internal sealed class RunService(IJobRunRepository runs, TimeProvider timeProvid
         }
 
         return new StatusReportResult(StatusReportOutcome.Updated, next);
+    }
+
+    public async Task<StatusEventOutcome> ApplyStatusEventAsync(
+        RunKey run, JobRunStatus status, DateTime startedAt, DateTime? finishedAt, string? errorSummary, CancellationToken ct)
+    {
+        ValidateStatusEvent(run, status, startedAt, finishedAt);
+
+        // Events can arrive in any order, and Pending -> terminal is not a valid transition. So every event first
+        // moves the run to Running at startedAt (a no-op when it already is, or already past it), then applies its own status.
+        var started = await ReportStatusAsync(run, JobRunStatus.Running, null, startedAt, ct).ConfigureAwait(false);
+        switch (started.Outcome)
+        {
+            case StatusReportOutcome.NotFound:
+                return StatusEventOutcome.NotFound;
+            case StatusReportOutcome.Conflict:
+                return StatusEventOutcome.Retry;
+        }
+
+        if (status == JobRunStatus.Running)
+        {
+            return ToEventOutcome(started.Outcome);
+        }
+
+        var finished = await ReportStatusAsync(run, status, errorSummary, finishedAt, ct).ConfigureAwait(false);
+        return ToEventOutcome(finished.Outcome);
     }
 
     public async Task<JobRunView?> GetRunAsync(RunKey run, CancellationToken ct)
@@ -118,6 +143,43 @@ internal sealed class RunService(IJobRunRepository runs, TimeProvider timeProvid
         if (limit is < 1 or > MaxOverdueLimit)
         {
             throw new OrchestratorValidationException("limit", $"limit must be between 1 and {MaxOverdueLimit}.");
+        }
+    }
+
+    private static StatusEventOutcome ToEventOutcome(StatusReportOutcome outcome) => outcome switch
+    {
+        StatusReportOutcome.Updated => StatusEventOutcome.Applied,
+        StatusReportOutcome.AlreadyInState => StatusEventOutcome.AlreadyApplied,
+        StatusReportOutcome.InvalidTransition => StatusEventOutcome.Late,
+        StatusReportOutcome.Conflict => StatusEventOutcome.Retry,
+        _ => StatusEventOutcome.NotFound,
+    };
+
+    private static void ValidateStatusEvent(RunKey run, JobRunStatus status, DateTime startedAt, DateTime? finishedAt)
+    {
+        if (status is not (JobRunStatus.Running or JobRunStatus.Succeeded or JobRunStatus.Failed))
+        {
+            throw new OrchestratorValidationException("status", "status must be Running, Succeeded or Failed.");
+        }
+
+        if (status != JobRunStatus.Running && finishedAt is null)
+        {
+            throw new OrchestratorValidationException("finishedAt", "finishedAt is required for a terminal status.");
+        }
+
+        RequireUtc("scheduledFor", run.ScheduledFor);
+        RequireUtc("startedAt", startedAt);
+        if (finishedAt is { } finished)
+        {
+            RequireUtc("finishedAt", finished);
+        }
+    }
+
+    private static void RequireUtc(string field, DateTime value)
+    {
+        if (value.Kind != DateTimeKind.Utc)
+        {
+            throw new OrchestratorValidationException(field, $"{field} must be UTC.");
         }
     }
 

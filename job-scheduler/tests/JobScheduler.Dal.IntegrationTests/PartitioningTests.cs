@@ -38,7 +38,7 @@ public class PartitioningTests(AzureSqlFixture fixture, ITestOutputHelper output
         await Fixture.Snapshots.UpsertAsync(snapshot, Ct);
         var route = Fixture.Shards.Resolve(snapshot.JobId);
 
-        var claimed = await Fixture.Runs.ClaimDueJobsAsync(route.ShardId, now, 100, Lease, Ct);
+        var claimed = await Fixture.Runs.ClaimDueJobsAsync(route.ShardId, now, TimeSpan.Zero, 100, Lease, Ct);
 
         var run = Assert.Single(claimed, c => c.JobId == snapshot.JobId);
         Assert.Equal(today, run.ScheduledFor.Date);
@@ -64,7 +64,7 @@ public class PartitioningTests(AzureSqlFixture fixture, ITestOutputHelper output
         var snapshot = Builders.DueSnapshot(now);
         Cleaner.TrackSnapshot(snapshot.JobId);
         await Fixture.Snapshots.UpsertAsync(snapshot, Ct);
-        var claimed = await Fixture.Runs.ClaimDueJobsAsync(Fixture.Shards.Resolve(snapshot.JobId).ShardId, now, 100, Lease, Ct);
+        var claimed = await Fixture.Runs.ClaimDueJobsAsync(Fixture.Shards.Resolve(snapshot.JobId).ShardId, now, TimeSpan.Zero, 100, Lease, Ct);
         var run = Assert.Single(claimed, c => c.JobId == snapshot.JobId);
 
         // The same run id with the wrong day finds no row: ScheduledFor is part of the lookup.

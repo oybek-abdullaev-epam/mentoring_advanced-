@@ -79,7 +79,7 @@ internal static class OrchestratorEndpoints
             return TypedResults.ValidationProblem(Error("scheduledFor", "scheduledFor must be UTC and end with 'Z'."));
         }
 
-        var result = await runs.ReportStatusAsync(new RunKey(runId, request.JobId, request.ScheduledFor), request.Status, request.ErrorSummary, ct);
+        var result = await runs.ReportStatusAsync(new RunKey(runId, request.JobId, request.ScheduledFor), request.Status, request.ErrorSummary, null, ct);
         return result.Outcome switch
         {
             StatusReportOutcome.Updated or StatusReportOutcome.AlreadyInState => TypedResults.Ok(new StatusReportResponse(result.Current!.Value)),

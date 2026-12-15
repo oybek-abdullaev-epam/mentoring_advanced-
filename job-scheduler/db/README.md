@@ -57,6 +57,14 @@ sqlcmd -S "tcp:$EUS_FQDN,1433" -d job-orchestrator-shard-1 --authentication-meth
 
 `$EUS_FQDN` is the logical server (defined in the guide); without `-K ReadOnly` sqlcmd connects to the primary of each database.
 
+The Container Apps deployment adds one more script, `grant-app-identity.sql`. It gives the apps' managed identity `db_datareader` and `db_datawriter` in each database (step 6 of the [Container Apps guide](../infra/azure-container-apps/README.md)):
+
+```bash
+for DB in job-details job-orchestrator job-orchestrator-shard-1; do
+  sqlcmd -S "tcp:$EUS_FQDN,1433" -d "$DB" --authentication-method ActiveDirectoryDefault -b -v IdentityName=id-jobscheduler-apps -i "db/grant-app-identity.sql"
+done
+```
+
 ## Which script runs against which target
 
 | Script | Primaries (R/W) | job-details BC readable secondary (`-K ReadOnly`) | job-orchestrator HA replica (`-K ReadOnly`) | Named replica (`job-orchestrator-reporting`) |
@@ -65,6 +73,7 @@ sqlcmd -S "tcp:$EUS_FQDN,1433" -d job-orchestrator-shard-1 --authentication-meth
 | `verify-replication.sql` | yes (`READ_WRITE`) | yes (`READ_ONLY`) | yes (`READ_ONLY`) | yes (`READ_ONLY`) |
 | `verify-sharding.sql` (with `-v FirstBucket=… LastBucket=…` of the shard) | yes (both shards) | no (`job-details` is not sharded) | yes (read-only) | yes (shard 0 only) |
 | `verify-replica-is-readonly.sql` | no (would report `UNEXPECTED`) | yes (expects error 3906) | yes (expects error 3906) | yes (expects error 3906) |
+| `grant-app-identity.sql` (with `-v IdentityName=id-jobscheduler-apps`) | yes — `job-details`, `job-orchestrator`, `job-orchestrator-shard-1`; run as the Entra admin | never (writes fail with 3906) | never | never (inherits the user from `job-orchestrator`) |
 
 Seeded rows reach the replicas asynchronously — via asynchronous redo on the BC readable secondary (job-details) and Hyperscale log apply (job-orchestrator) — so replica row counts may lag the primary briefly.
 

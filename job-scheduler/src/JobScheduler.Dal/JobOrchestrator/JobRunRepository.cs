@@ -19,11 +19,19 @@ public sealed class JobRunRepository(IShardedSqlConnectionFactory connections, T
     // UPDLOCK keeps the selected rows locked until commit, so no other claimer can pick (or update) them meanwhile.
     // READPAST makes a parallel claimer skip rows locked by someone else instead of blocking on them or claiming
     // them twice. ROWLOCK keeps the lock granularity at single rows, so claimers do not block each other on pages.
+    // Rows due within the look-ahead window are claimed early. A Singleton whose lock is held by a live run is claimed
+    // only once it is actually due (then it becomes LockFailed), never early: an early claim would fail for a window
+    // that may still turn out free.
     private const string SelectDueSql = """
-        SELECT TOP (@BatchSize) JobId, ConcurrencyMode, ScheduleType, RepeatStepSize, RepeatStepUnit,
+        SELECT TOP (@BatchSize) JobId, UserId, ConcurrencyMode, ScheduleType, RepeatStepSize, RepeatStepUnit,
                NextRunAt, LaunchDetails, CurrentRunId, LockedUntil
         FROM dbo.JobScheduleSnapshot WITH (UPDLOCK, READPAST, ROWLOCK)
-        WHERE Status = N'Active' AND NextRunAt <= @UtcNow
+        WHERE Status = N'Active'
+          AND NextRunAt <= @Horizon
+          AND (NextRunAt <= @UtcNow
+               OR ConcurrencyMode = N'Concurrent'
+               OR CurrentRunId IS NULL
+               OR LockedUntil < @UtcNow)
         ORDER BY NextRunAt;
         """;
 
@@ -68,6 +76,12 @@ public sealed class JobRunRepository(IShardedSqlConnectionFactory connections, T
             FinishedAt = CASE WHEN @Next IN (N'Succeeded', N'Failed', N'TimedOut', N'Cancelled') THEN @UtcNow ELSE FinishedAt END,
             ErrorSummary = COALESCE(@ErrorSummary, ErrorSummary)
         WHERE Id = @RunId AND ScheduledFor = @ScheduledFor AND Status = @Expected;
+        """;
+
+    // Read after UpdateStatusSql in the same transaction, so ErrorSummary is already COALESCE(new, stored).
+    private const string GetFailureContextSql = """
+        SELECT (SELECT UserId FROM dbo.JobScheduleSnapshot WHERE JobId = @JobId) AS UserId,
+               (SELECT ErrorSummary FROM dbo.JobRun WHERE Id = @RunId AND ScheduledFor = @ScheduledFor) AS ErrorSummary;
         """;
 
     private const string GetRunStatusSql = """
@@ -118,8 +132,9 @@ public sealed class JobRunRepository(IShardedSqlConnectionFactory connections, T
 
     static JobRunRepository() => DapperConfig.EnsureConfigured();
 
-    public async Task<IReadOnlyList<ClaimedRun>> ClaimDueJobsAsync(int shardId, DateTime utcNow, int batchSize, TimeSpan runLease, CancellationToken ct)
+    public async Task<IReadOnlyList<ClaimedRun>> ClaimDueJobsAsync(int shardId, DateTime utcNow, TimeSpan lookAhead, int batchSize, TimeSpan runLease, CancellationToken ct)
     {
+        ArgumentOutOfRangeException.ThrowIfLessThan(lookAhead, TimeSpan.Zero);
         ArgumentOutOfRangeException.ThrowIfLessThan(batchSize, 1);
         ArgumentOutOfRangeException.ThrowIfGreaterThan(batchSize, MaxClaimBatchSize);
         ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(runLease, TimeSpan.Zero);
@@ -134,7 +149,7 @@ public sealed class JobRunRepository(IShardedSqlConnectionFactory connections, T
             await using var transaction = connection.BeginTransaction();
 
             var due = (await connection.QueryAsync<DueSnapshot>(
-                new CommandDefinition(SelectDueSql, new { BatchSize = batchSize, UtcNow = utcNow }, transaction, cancellationToken: token)).ConfigureAwait(false)).AsList();
+                new CommandDefinition(SelectDueSql, new { BatchSize = batchSize, UtcNow = utcNow, Horizon = utcNow + lookAhead }, transaction, cancellationToken: token)).ConfigureAwait(false)).AsList();
 
             var runs = new List<ClaimedRun>(due.Count);
             foreach (var row in due)
@@ -172,23 +187,41 @@ public sealed class JobRunRepository(IShardedSqlConnectionFactory connections, T
             ErrorSummary = errorSummary,
         };
 
+        var notifyFailure = next is JobRunStatus.Failed or JobRunStatus.TimedOut;
+
+        // The outbox partition key must come from the repository's clock, not the caller's.
+        var createdAt = PartitionKeys.TruncateToMilliseconds(timeProvider.GetUtcNow().UtcDateTime);
+
         var route = connections.Resolve(run.JobId);
         var updated = await connections.ForShard(route.ShardId).ExecuteAsync(DbRole.ReadWrite, async (connection, _, token) =>
         {
-            var rows = await connection.ExecuteAsync(new CommandDefinition(UpdateStatusSql, parameters, cancellationToken: token)).ConfigureAwait(false);
+            // Only failure transitions need a transaction: the status change and its notification commit together.
+            await using var transaction = notifyFailure ? connection.BeginTransaction() : null;
+
+            var rows = await connection.ExecuteAsync(new CommandDefinition(UpdateStatusSql, parameters, transaction, cancellationToken: token)).ConfigureAwait(false);
             if (rows == 1)
             {
+                if (transaction is not null)
+                {
+                    await InsertFailureOutboxAsync(connection, transaction, run, next, utcNow, createdAt, token).ConfigureAwait(false);
+                    await transaction.CommitAsync(token).ConfigureAwait(false);
+                }
+
                 return true;
             }
 
             // 0 rows: someone else moved the run, or an earlier attempt of ours committed before the connection dropped.
+            // Nothing is inserted here, so a retry after a lost commit acknowledgement never writes a second outbox row.
             // This is a ReadWrite connection, so the re-read hits the primary and cannot be stale.
             var current = await connection.QuerySingleOrDefaultAsync<string>(
-                new CommandDefinition(GetRunStatusSql, new { run.RunId, run.ScheduledFor }, cancellationToken: token)).ConfigureAwait(false);
+                new CommandDefinition(GetRunStatusSql, new { run.RunId, run.ScheduledFor }, transaction, cancellationToken: token)).ConfigureAwait(false);
             return current == parameters.Next;
         }, ct).ConfigureAwait(false);
 
-        OrchestratorLog.Operation(logger, nameof(TryUpdateStatusAsync), route, run.JobId, PartitionKeys.JobRun(run.ScheduledFor), DbRole.ReadWrite);
+        var partition = notifyFailure
+            ? $"{PartitionKeys.JobRun(run.ScheduledFor)},{PartitionKeys.JobRunOutbox(createdAt)}"
+            : PartitionKeys.JobRun(run.ScheduledFor);
+        OrchestratorLog.Operation(logger, nameof(TryUpdateStatusAsync), route, run.JobId, partition, DbRole.ReadWrite);
         return updated;
     }
 
@@ -314,7 +347,7 @@ public sealed class JobRunRepository(IShardedSqlConnectionFactory connections, T
         }
     }
 
-    // One line per claimed run. A LockFailed run has no outbox row, so it only touches a JobRun partition.
+    // One line per claimed run. Every claimed run, LockFailed included, touches a JobRun and a JobRunOutbox partition.
     private void LogClaimed(int shardId, IReadOnlyList<ClaimedRun> claimed, DateTime createdAt)
     {
         foreach (var run in claimed)
@@ -327,9 +360,7 @@ public sealed class JobRunRepository(IShardedSqlConnectionFactory connections, T
 
             if (logger.IsEnabled(LogLevel.Debug))
             {
-                var partition = run.Status == JobRunStatus.Pending
-                    ? $"{PartitionKeys.JobRun(run.ScheduledFor)},{PartitionKeys.JobRunOutbox(createdAt)}"
-                    : PartitionKeys.JobRun(run.ScheduledFor);
+                var partition = $"{PartitionKeys.JobRun(run.ScheduledFor)},{PartitionKeys.JobRunOutbox(createdAt)}";
                 OrchestratorLog.Operation(logger, nameof(ClaimDueJobsAsync), run.JobId, route.Bucket, shardId, partition, DbRole.ReadWrite);
             }
         }
@@ -362,7 +393,9 @@ public sealed class JobRunRepository(IShardedSqlConnectionFactory connections, T
             await Execute(connection, transaction, AdvanceNextRunSql, new { row.JobId, NextRunAt = nextRunAt }, ct).ConfigureAwait(false);
         }
 
-        var deadline = utcNow + runLease;
+        // Counted from the run time, not the claim time: a run claimed ahead gets its full lease after ScheduledFor,
+        // and a missed slot (ScheduledFor in the past) must not be born overdue.
+        var deadline = (scheduledFor > utcNow ? scheduledFor : utcNow) + runLease;
         var inserted = await Execute(connection, transaction, InsertRunSql, new
         {
             Id = runId,
@@ -384,12 +417,34 @@ public sealed class JobRunRepository(IShardedSqlConnectionFactory connections, T
             if (locked == 0)
             {
                 status = JobRunStatus.LockFailed;
+                var errorSummary = $"Singleton lock held by run {row.CurrentRunId}";
                 await Execute(connection, transaction, MarkLockFailedSql, new
                 {
                     RunId = runId,
                     ScheduledFor = scheduledFor,
                     UtcNow = utcNow,
-                    ErrorSummary = $"Singleton lock held by run {row.CurrentRunId}",
+                    ErrorSummary = errorSummary,
+                }, ct).ConfigureAwait(false);
+
+                var failure = new JobRunFailedPayload
+                {
+                    RunId = runId,
+                    JobId = row.JobId,
+                    UserId = row.UserId,
+                    ScheduledFor = scheduledFor,
+                    Status = JobRunStatus.LockFailed,
+                    ErrorSummary = errorSummary,
+                    OccurredAt = utcNow,
+                };
+
+                await Execute(connection, transaction, InsertRunOutboxSql, new
+                {
+                    Id = Ids.NewId(),
+                    RunId = runId,
+                    EventType = RunOutboxEventType.NotifyFailure.ToString(),
+                    Payload = JsonSerializer.Serialize(failure, Json.Default),
+                    ScheduledEnqueueAt = utcNow,
+                    CreatedAt = createdAt,
                 }, ct).ConfigureAwait(false);
             }
         }
@@ -428,12 +483,52 @@ public sealed class JobRunRepository(IShardedSqlConnectionFactory connections, T
         };
     }
 
+    private static async Task InsertFailureOutboxAsync(
+        SqlConnection connection, SqlTransaction transaction, RunKey run, JobRunStatus status, DateTime utcNow, DateTime createdAt, CancellationToken ct)
+    {
+        var context = await connection.QuerySingleAsync<FailureContext>(
+            new CommandDefinition(GetFailureContextSql, new { run.JobId, run.RunId, run.ScheduledFor }, transaction, cancellationToken: ct)).ConfigureAwait(false);
+
+        // A run is always claimed from a snapshot on the same shard. Failing loudly rolls the status change back
+        // rather than losing the notification.
+        var userId = context.UserId
+            ?? throw new InvalidOperationException($"Snapshot {run.JobId} not found; cannot notify the failure of run {run.RunId}.");
+
+        var payload = new JobRunFailedPayload
+        {
+            RunId = run.RunId,
+            JobId = run.JobId,
+            UserId = userId,
+            ScheduledFor = run.ScheduledFor,
+            Status = status,
+            ErrorSummary = context.ErrorSummary,
+            OccurredAt = utcNow,
+        };
+
+        await Execute(connection, transaction, InsertRunOutboxSql, new
+        {
+            Id = Ids.NewId(),
+            run.RunId,
+            EventType = RunOutboxEventType.NotifyFailure.ToString(),
+            Payload = JsonSerializer.Serialize(payload, Json.Default),
+            ScheduledEnqueueAt = utcNow,
+            CreatedAt = createdAt,
+        }, ct).ConfigureAwait(false);
+    }
+
     private static Task<int> Execute(SqlConnection connection, SqlTransaction transaction, string sql, object parameters, CancellationToken ct) =>
         connection.ExecuteAsync(new CommandDefinition(sql, parameters, transaction, cancellationToken: ct));
+
+    private sealed class FailureContext
+    {
+        public Guid? UserId { get; init; }
+        public string? ErrorSummary { get; init; }
+    }
 
     private sealed class DueSnapshot
     {
         public Guid JobId { get; init; }
+        public Guid UserId { get; init; }
         public ConcurrencyMode ConcurrencyMode { get; init; }
         public ScheduleType ScheduleType { get; init; }
         public int? RepeatStepSize { get; init; }

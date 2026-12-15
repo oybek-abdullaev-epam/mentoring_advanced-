@@ -16,7 +16,11 @@ public static class ServiceCollectionExtensions
             .Validate(
                 o => o.ClaimBatchSize is >= 1 and <= OrchestratorOptions.MaxClaimBatchSize,
                 $"{OrchestratorOptions.SectionName}:ClaimBatchSize must be between 1 and {OrchestratorOptions.MaxClaimBatchSize}.")
-            .Validate(o => o.RunLease > TimeSpan.Zero, $"{OrchestratorOptions.SectionName}:RunLease must be greater than zero.");
+            .Validate(o => o.RunLease > TimeSpan.Zero, $"{OrchestratorOptions.SectionName}:RunLease must be greater than zero.")
+            .Validate(
+                o => o.LookAhead >= TimeSpan.Zero && o.LookAhead <= OrchestratorOptions.MaxLookAhead,
+                $"{OrchestratorOptions.SectionName}:LookAhead must be between zero and {OrchestratorOptions.MaxLookAhead}.")
+            .Validate(o => o.ClaimInterval > TimeSpan.Zero, $"{OrchestratorOptions.SectionName}:ClaimInterval must be greater than zero.");
 
         services.TryAddSingleton(TimeProvider.System);
         services.TryAddSingleton<ISnapshotService, SnapshotService>();

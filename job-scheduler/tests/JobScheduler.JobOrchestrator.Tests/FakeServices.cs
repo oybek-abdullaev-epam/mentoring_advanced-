@@ -32,11 +32,15 @@ internal sealed class FakeRunService : IRunService
 
     public RunKey? LastRead { get; private set; }
 
-    public Task<StatusReportResult> ReportStatusAsync(RunKey run, JobRunStatus next, string? errorSummary, CancellationToken ct)
+    public Task<StatusReportResult> ReportStatusAsync(RunKey run, JobRunStatus next, string? errorSummary, DateTime? occurredAt, CancellationToken ct)
     {
         LastReported = run;
         return Task.FromResult(Report);
     }
+
+    public Task<StatusEventOutcome> ApplyStatusEventAsync(
+        RunKey run, JobRunStatus status, DateTime startedAt, DateTime? finishedAt, string? errorSummary, CancellationToken ct) =>
+        Task.FromResult(StatusEventOutcome.Applied);
 
     public Task<JobRunView?> GetRunAsync(RunKey run, CancellationToken ct)
     {

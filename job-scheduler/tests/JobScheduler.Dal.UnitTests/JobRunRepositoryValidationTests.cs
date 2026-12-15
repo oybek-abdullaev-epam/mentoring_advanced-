@@ -106,7 +106,7 @@ public class JobRunRepositoryValidationTests
         var (repository, factory) = Create();
 
         await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() =>
-            repository.ClaimDueJobsAsync(0, Now, batchSize, Lease, CancellationToken.None));
+            repository.ClaimDueJobsAsync(0, Now, TimeSpan.Zero, batchSize, Lease, CancellationToken.None));
 
         Assert.Equal(0, factory.OpenCalls);
     }
@@ -119,9 +119,31 @@ public class JobRunRepositoryValidationTests
         var (repository, factory) = Create();
 
         await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() =>
-            repository.ClaimDueJobsAsync(0, Now, 10, TimeSpan.FromSeconds(leaseSeconds), CancellationToken.None));
+            repository.ClaimDueJobsAsync(0, Now, TimeSpan.Zero, 10, TimeSpan.FromSeconds(leaseSeconds), CancellationToken.None));
 
         Assert.Equal(0, factory.OpenCalls);
+    }
+
+    [Theory]
+    [InlineData(-1)]
+    [InlineData(-60)]
+    public async Task ClaimDueJobs_NegativeLookAhead_Throws_BeforeOpeningConnection(int lookAheadSeconds)
+    {
+        var (repository, factory) = Create();
+
+        await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() =>
+            repository.ClaimDueJobsAsync(0, Now, TimeSpan.FromSeconds(lookAheadSeconds), 10, Lease, CancellationToken.None));
+
+        Assert.Equal(0, factory.OpenCalls);
+    }
+
+    [Fact]
+    public async Task ClaimDueJobs_PositiveLookAhead_ReachesTheConnection()
+    {
+        var (repository, _) = Create();
+
+        await Assert.ThrowsAsync<ConnectionRequestedException>(() =>
+            repository.ClaimDueJobsAsync(0, Now, TimeSpan.FromMinutes(1), 10, Lease, CancellationToken.None));
     }
 
     [Fact]
@@ -130,7 +152,7 @@ public class JobRunRepositoryValidationTests
         var (repository, factory) = Create();
 
         await Assert.ThrowsAsync<ArgumentException>(() =>
-            repository.ClaimDueJobsAsync(0, DateTime.SpecifyKind(Now, DateTimeKind.Local), 10, Lease, CancellationToken.None));
+            repository.ClaimDueJobsAsync(0, DateTime.SpecifyKind(Now, DateTimeKind.Local), TimeSpan.Zero, 10, Lease, CancellationToken.None));
 
         Assert.Equal(0, factory.OpenCalls);
     }
@@ -141,7 +163,7 @@ public class JobRunRepositoryValidationTests
         var (repository, _) = Create();
 
         await Assert.ThrowsAsync<ConnectionRequestedException>(() =>
-            repository.ClaimDueJobsAsync(0, DateTime.SpecifyKind(Now, DateTimeKind.Unspecified), 10, Lease, CancellationToken.None));
+            repository.ClaimDueJobsAsync(0, DateTime.SpecifyKind(Now, DateTimeKind.Unspecified), TimeSpan.Zero, 10, Lease, CancellationToken.None));
     }
 
     [Theory]
@@ -152,7 +174,7 @@ public class JobRunRepositoryValidationTests
         var (repository, _) = Create();
 
         await Assert.ThrowsAsync<ConnectionRequestedException>(() =>
-            repository.ClaimDueJobsAsync(0, Now, batchSize, Lease, CancellationToken.None));
+            repository.ClaimDueJobsAsync(0, Now, TimeSpan.Zero, batchSize, Lease, CancellationToken.None));
     }
 
     [Theory]
@@ -236,7 +258,7 @@ public class JobRunRepositoryValidationTests
     {
         var (repository, factory) = Create();
 
-        await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() => repository.ClaimDueJobsAsync(shardId, Now, 10, Lease, CancellationToken.None));
+        await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() => repository.ClaimDueJobsAsync(shardId, Now, TimeSpan.Zero, 10, Lease, CancellationToken.None));
         await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() => repository.GetPendingRunOutboxAsync(shardId, 10, CancellationToken.None));
         await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() => repository.MarkRunOutboxProcessedAsync(shardId, Guid.NewGuid(), Now, CancellationToken.None));
 
@@ -250,7 +272,7 @@ public class JobRunRepositoryValidationTests
     {
         var (repository, _) = Create();
 
-        await Assert.ThrowsAsync<ConnectionRequestedException>(() => repository.ClaimDueJobsAsync(shardId, Now, 10, Lease, CancellationToken.None));
+        await Assert.ThrowsAsync<ConnectionRequestedException>(() => repository.ClaimDueJobsAsync(shardId, Now, TimeSpan.Zero, 10, Lease, CancellationToken.None));
         await Assert.ThrowsAsync<ConnectionRequestedException>(() => repository.GetPendingRunOutboxAsync(shardId, 10, CancellationToken.None));
         await Assert.ThrowsAsync<ConnectionRequestedException>(() => repository.MarkRunOutboxProcessedAsync(shardId, Guid.NewGuid(), Now, CancellationToken.None));
     }
