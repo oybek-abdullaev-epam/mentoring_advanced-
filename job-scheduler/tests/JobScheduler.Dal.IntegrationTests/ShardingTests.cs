@@ -129,7 +129,7 @@ public class ShardingTests(AzureSqlFixture fixture, ITestOutputHelper output) : 
         }
 
         var (history, elapsed) = await Polling.UntilAsync<IReadOnlyList<JobRunView>>(
-            () => Fixture.Runs.GetRunHistoryAsync(snapshot.JobId, 10, Ct)!,
+            () => Fixture.Runs.GetRunHistoryAsync(snapshot.JobId, 10, null, Ct)!,
             runs => runs is { Count: 2 },
             Ct);
         Output.WriteLine($"Replica of shard {shardId} caught up after {elapsed.TotalMilliseconds:F0} ms");

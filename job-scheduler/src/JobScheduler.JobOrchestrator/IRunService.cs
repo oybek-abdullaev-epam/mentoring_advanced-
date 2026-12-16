@@ -15,7 +15,7 @@ public interface IRunService
 
     Task<JobRunView?> GetRunAsync(RunKey run, CancellationToken ct);
 
-    Task<IReadOnlyList<JobRunView>> GetHistoryAsync(Guid jobId, int take, CancellationToken ct);
+    Task<IReadOnlyList<JobRunView>> GetHistoryAsync(Guid jobId, int take, DateTime? before, CancellationToken ct);
 
     Task<IReadOnlyList<JobRunView>> GetOverdueAsync(int limit, CancellationToken ct);
 

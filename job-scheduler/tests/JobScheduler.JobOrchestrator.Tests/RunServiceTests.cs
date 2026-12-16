@@ -367,11 +367,11 @@ public sealed class RunServiceTests
 
     [Theory]
     [InlineData(0)]
-    [InlineData(501)]
+    [InlineData(1001)]
     public async Task GetHistory_TakeOutOfRange_IsAValidationError(int take)
     {
         var ex = await Assert.ThrowsAsync<OrchestratorValidationException>(
-            () => _service.GetHistoryAsync(Guid.NewGuid(), take, TestContext.Current.CancellationToken));
+            () => _service.GetHistoryAsync(Guid.NewGuid(), take, null, TestContext.Current.CancellationToken));
 
         Assert.Contains("take", ex.Errors.Keys);
         Assert.DoesNotContain(nameof(IJobRunRepository.GetRunHistoryAsync), _repository.CallNames());
@@ -394,12 +394,36 @@ public sealed class RunServiceTests
     public async Task GetHistory_PassesTakeThrough()
     {
         var jobId = Guid.NewGuid();
-        _repository.GetRunHistoryAsync(jobId, 20, Arg.Any<CancellationToken>())
+        _repository.GetRunHistoryAsync(jobId, 20, null, Arg.Any<CancellationToken>())
             .Returns([Runs.View(new RunKey(Guid.NewGuid(), jobId, Runs.ScheduledFor), JobRunStatus.Succeeded)]);
 
-        var history = await _service.GetHistoryAsync(jobId, 20, TestContext.Current.CancellationToken);
+        var history = await _service.GetHistoryAsync(jobId, 20, null, TestContext.Current.CancellationToken);
 
         Assert.Single(history);
+    }
+
+    [Fact]
+    public async Task GetHistory_MaxTake_IsAccepted()
+    {
+        var jobId = Guid.NewGuid();
+
+        await _service.GetHistoryAsync(jobId, 1000, null, TestContext.Current.CancellationToken);
+
+        await _repository.Received(1).GetRunHistoryAsync(jobId, 1000, null, Arg.Any<CancellationToken>());
+    }
+
+    [Fact]
+    public async Task GetHistory_PassesBeforeThrough()
+    {
+        var jobId = Guid.NewGuid();
+        var before = new DateTime(2026, 12, 15, 10, 0, 0, DateTimeKind.Utc);
+        _repository.GetRunHistoryAsync(jobId, 20, before, Arg.Any<CancellationToken>())
+            .Returns([Runs.View(new RunKey(Guid.NewGuid(), jobId, before.AddMinutes(-1)), JobRunStatus.Succeeded)]);
+
+        var history = await _service.GetHistoryAsync(jobId, 20, before, TestContext.Current.CancellationToken);
+
+        Assert.Single(history);
+        await _repository.Received(1).GetRunHistoryAsync(jobId, 20, before, Arg.Any<CancellationToken>());
     }
 
     [Fact]

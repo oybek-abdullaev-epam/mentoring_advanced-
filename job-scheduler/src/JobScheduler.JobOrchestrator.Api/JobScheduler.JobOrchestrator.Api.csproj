@@ -5,6 +5,9 @@
   <ItemGroup>
     <PackageReference Include="Microsoft.AspNetCore.OpenApi" />
     <PackageReference Include="Swashbuckle.AspNetCore.SwaggerUI" />
+    <PackageReference Include="Google.Protobuf" />
+    <PackageReference Include="Grpc.Tools" PrivateAssets="all" />
+    <Protobuf Include="Protos\run_history.proto" GrpcServices="None" />
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="../JobScheduler.JobOrchestrator/JobScheduler.JobOrchestrator.csproj" />
@@ -12,5 +15,6 @@
   </ItemGroup>
   <ItemGroup>
     <InternalsVisibleTo Include="JobScheduler.JobOrchestrator.Tests" />
+    <InternalsVisibleTo Include="JobScheduler.Benchmarks" />
   </ItemGroup>
 </Project>

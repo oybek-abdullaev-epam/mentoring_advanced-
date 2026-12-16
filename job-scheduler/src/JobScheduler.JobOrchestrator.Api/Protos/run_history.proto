@@ -1,0 +1,33 @@
+syntax = "proto3";
+
+package jobscheduler.orchestrator.v1;
+
+option csharp_namespace = "JobScheduler.JobOrchestrator.Api.Contracts.Protobuf";
+
+enum RunStatus {
+  RUN_STATUS_UNSPECIFIED = 0;
+  RUN_STATUS_PENDING = 1;
+  RUN_STATUS_RUNNING = 2;
+  RUN_STATUS_SUCCEEDED = 3;
+  RUN_STATUS_FAILED = 4;
+  RUN_STATUS_TIMED_OUT = 5;
+  RUN_STATUS_LOCK_FAILED = 6;
+  RUN_STATUS_CANCELLED = 7;
+}
+
+message RunHistoryItem {
+  // 16 bytes, RFC 4122 (big-endian) order.
+  bytes run_id = 1;
+  // Unix epoch milliseconds, UTC. The DB columns are DATETIME2(3), so nothing is lost.
+  int64 scheduled_for_unix_ms = 2;
+  RunStatus status = 3;
+  optional int64 started_at_unix_ms = 4;
+  optional int64 finished_at_unix_ms = 5;
+  optional string error_summary = 6;
+}
+
+message RunHistoryPage {
+  bytes job_id = 1;
+  repeated RunHistoryItem items = 2;
+  optional int64 next_before_unix_ms = 3;
+}

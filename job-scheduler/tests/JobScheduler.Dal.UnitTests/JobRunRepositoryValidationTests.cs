@@ -180,26 +180,47 @@ public class JobRunRepositoryValidationTests
     [Theory]
     [InlineData(0)]
     [InlineData(-1)]
-    [InlineData(501)]
+    [InlineData(1001)]
     public async Task GetRunHistory_TakeOutOfRange_Throws_BeforeOpeningConnection(int take)
     {
         var (repository, factory) = Create();
 
         await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() =>
-            repository.GetRunHistoryAsync(Guid.NewGuid(), take, CancellationToken.None));
+            repository.GetRunHistoryAsync(Guid.NewGuid(), take, null, CancellationToken.None));
 
         Assert.Equal(0, factory.OpenCalls);
     }
 
     [Theory]
     [InlineData(1)]
-    [InlineData(500)]
+    [InlineData(1000)]
     public async Task GetRunHistory_BoundaryTake_ReachesTheConnection(int take)
     {
         var (repository, _) = Create();
 
         await Assert.ThrowsAsync<ConnectionRequestedException>(() =>
-            repository.GetRunHistoryAsync(Guid.NewGuid(), take, CancellationToken.None));
+            repository.GetRunHistoryAsync(Guid.NewGuid(), take, null, CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task GetRunHistory_LocalBefore_Throws_BeforeOpeningConnection()
+    {
+        var (repository, factory) = Create();
+        var before = new DateTime(2026, 1, 1, 0, 0, 0, DateTimeKind.Local);
+
+        await Assert.ThrowsAsync<ArgumentException>(() =>
+            repository.GetRunHistoryAsync(Guid.NewGuid(), 20, before, CancellationToken.None));
+
+        Assert.Equal(0, factory.OpenCalls);
+    }
+
+    [Fact]
+    public async Task GetRunHistory_UtcBefore_ReachesTheConnection()
+    {
+        var (repository, _) = Create();
+
+        await Assert.ThrowsAsync<ConnectionRequestedException>(() =>
+            repository.GetRunHistoryAsync(Guid.NewGuid(), 20, Now, CancellationToken.None));
     }
 
     [Theory]

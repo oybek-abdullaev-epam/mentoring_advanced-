@@ -14,7 +14,7 @@ internal static class Doubles
         var runs = Substitute.For<IJobRunRepository>();
         runs.ClaimDueJobsAsync(default, default, default, default, default, default).ReturnsForAnyArgs<IReadOnlyList<ClaimedRun>>([]);
         runs.GetOverdueRunsAsync(default, default, default).ReturnsForAnyArgs<IReadOnlyList<JobRunView>>([]);
-        runs.GetRunHistoryAsync(default, default, default).ReturnsForAnyArgs<IReadOnlyList<JobRunView>>([]);
+        runs.GetRunHistoryAsync(default, default, default, default).ReturnsForAnyArgs<IReadOnlyList<JobRunView>>([]);
         runs.TryUpdateStatusAsync(default, default, default, default, default, default).ReturnsForAnyArgs(true);
         runs.GetRunAsync(default, default, default).ReturnsForAnyArgs((JobRunView?)null);
         return runs;

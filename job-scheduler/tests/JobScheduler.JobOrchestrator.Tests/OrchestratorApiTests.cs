@@ -2,6 +2,9 @@ using System.Net;
 using System.Text;
 using System.Text.Json;
 using JobScheduler.Dal.Contracts;
+using JobScheduler.Dal.JobOrchestrator;
+using JobScheduler.JobOrchestrator.Api.Contracts;
+using JobScheduler.JobOrchestrator.Api.Contracts.Protobuf;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.Extensions.DependencyInjection;
@@ -198,7 +201,7 @@ public sealed class OrchestratorApiTests : IDisposable
     [Fact]
     public async Task History_TakeOutOfRange_Returns400()
     {
-        var response = await _client.GetAsync($"/api/jobs/{Guid.NewGuid()}/runs?take=9999", TestContext.Current.CancellationToken);
+        var response = await _client.GetAsync($"/api/jobs/{Guid.NewGuid()}/runs?take=1001", TestContext.Current.CancellationToken);
 
         Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
     }
@@ -209,6 +212,157 @@ public sealed class OrchestratorApiTests : IDisposable
         var response = await _client.GetAsync($"/api/jobs/{Guid.NewGuid()}/runs", TestContext.Current.CancellationToken);
 
         Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+    }
+
+    private static JobRunView[] HistoryOf(Guid jobId, int count) =>
+        [.. Enumerable.Range(0, count).Select(i => new JobRunView
+        {
+            Id = Guid.NewGuid(),
+            JobId = jobId,
+            ScheduledFor = new DateTime(2030, 1, 1, 0, 0, 0, DateTimeKind.Unspecified).AddMinutes(-i),
+            Status = i == 0 ? JobRunStatus.Failed : JobRunStatus.Succeeded,
+            StartedAt = new DateTime(2030, 1, 1, 0, 0, 1, DateTimeKind.Unspecified).AddMinutes(-i),
+            FinishedAt = new DateTime(2030, 1, 1, 0, 0, 2, DateTimeKind.Unspecified).AddMinutes(-i),
+            ErrorSummary = i == 0 ? "HTTP 503" : null,
+            Deadline = new DateTime(2030, 1, 1, 0, 15, 0, DateTimeKind.Unspecified),
+            ServiceBusSequenceNumber = 7,
+            CreatedAt = new DateTime(2030, 1, 1, 0, 0, 0, DateTimeKind.Unspecified),
+        })];
+
+    private Task<HttpResponseMessage> GetHistory(Guid jobId, string query = "", string? accept = null)
+    {
+        var request = new HttpRequestMessage(HttpMethod.Get, $"/api/jobs/{jobId}/runs{query}");
+        if (accept is not null)
+        {
+            request.Headers.TryAddWithoutValidation("Accept", accept);
+        }
+
+        return _client.SendAsync(request, TestContext.Current.CancellationToken);
+    }
+
+    [Fact]
+    public async Task History_Default_ReturnsTheJsonPage()
+    {
+        var jobId = Guid.NewGuid();
+        _runs.HistoryRuns = HistoryOf(jobId, 3);
+
+        var response = await GetHistory(jobId, "?take=3");
+
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        Assert.Equal("application/json", response.Content.Headers.ContentType?.MediaType);
+        Assert.Contains("Accept", response.Headers.Vary);
+        var page = await ReadJson(response);
+        Assert.Equal(jobId, page.GetProperty("jobId").GetGuid());
+        Assert.EndsWith("Z", page.GetProperty("nextBefore").GetString());
+        var items = page.GetProperty("items");
+        Assert.Equal(3, items.GetArrayLength());
+        var first = items[0];
+        Assert.Equal(["runId", "scheduledFor", "status", "startedAt", "finishedAt", "errorSummary"], first.EnumerateObject().Select(p => p.Name));
+        Assert.Equal("Failed", first.GetProperty("status").GetString());
+        Assert.Equal("2030-01-01T00:00:00Z", first.GetProperty("scheduledFor").GetString());
+        Assert.EndsWith("Z", first.GetProperty("startedAt").GetString());
+        Assert.EndsWith("Z", first.GetProperty("finishedAt").GetString());
+    }
+
+    [Fact]
+    public async Task History_ProtobufAccept_ReturnsTheProtobufPage()
+    {
+        var jobId = Guid.NewGuid();
+        var data = HistoryOf(jobId, 3);
+        _runs.HistoryRuns = data;
+
+        var response = await GetHistory(jobId, "?take=3", "application/x-protobuf");
+
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        Assert.Equal("application/x-protobuf", response.Content.Headers.ContentType?.MediaType);
+        Assert.Contains("Accept", response.Headers.Vary);
+        var bytes = await response.Content.ReadAsByteArrayAsync(TestContext.Current.CancellationToken);
+        Assert.Equal(bytes.Length, response.Content.Headers.ContentLength);
+        var page = RunHistoryPage.Parser.ParseFrom(bytes);
+        Assert.Equal(jobId, RunHistoryMapper.ToGuid(page.JobId));
+        Assert.Equal(3, page.Items.Count);
+        Assert.Equal(data[0].Id, RunHistoryMapper.ToGuid(page.Items[0].RunId));
+        Assert.True(page.HasNextBeforeUnixMs);
+    }
+
+    [Theory]
+    [InlineData("application/json, application/x-protobuf;q=0.9", "application/x-protobuf")]
+    [InlineData("Application/X-Protobuf", "application/x-protobuf")]
+    [InlineData("*/*", "application/json")]
+    [InlineData("application/json", "application/json")]
+    [InlineData("text/plain", "application/json")]
+    public async Task History_AcceptNegotiation(string accept, string expectedContentType)
+    {
+        var response = await GetHistory(Guid.NewGuid(), accept: accept);
+
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        Assert.Equal(expectedContentType, response.Content.Headers.ContentType?.MediaType);
+        Assert.Contains("Accept", response.Headers.Vary);
+    }
+
+    [Fact]
+    public async Task History_MaxTake_IsAccepted()
+    {
+        var response = await GetHistory(Guid.NewGuid(), "?take=1000");
+
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        Assert.Equal(1000, _runs.LastHistoryTake);
+    }
+
+    [Fact]
+    public async Task History_BeforeWithoutZ_Returns400_AndSkipsTheService()
+    {
+        var response = await GetHistory(Guid.NewGuid(), "?before=2030-01-01T00:00:00");
+
+        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+        var problem = await ReadJson(response);
+        Assert.True(problem.GetProperty("errors").TryGetProperty("before", out _));
+        Assert.Equal(0, _runs.HistoryCalls);
+    }
+
+    [Fact]
+    public async Task History_ValidBefore_ReachesTheServiceAsUtc()
+    {
+        var response = await GetHistory(Guid.NewGuid(), "?before=2030-01-01T00:00:00Z");
+
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        Assert.Equal(new DateTime(2030, 1, 1, 0, 0, 0, DateTimeKind.Utc), _runs.LastHistoryBefore);
+        Assert.Equal(DateTimeKind.Utc, _runs.LastHistoryBefore!.Value.Kind);
+    }
+
+    [Fact]
+    public async Task History_NoBefore_PassesNull()
+    {
+        await GetHistory(Guid.NewGuid());
+
+        Assert.Null(_runs.LastHistoryBefore);
+        Assert.Equal(20, _runs.LastHistoryTake);
+    }
+
+    [Fact]
+    public async Task History_ShortPage_HasNoNextBefore()
+    {
+        var jobId = Guid.NewGuid();
+        _runs.HistoryRuns = HistoryOf(jobId, 2);
+
+        var json = await ReadJson(await GetHistory(jobId, "?take=3"));
+        var protobuf = await GetHistory(jobId, "?take=3", "application/x-protobuf");
+        var page = RunHistoryPage.Parser.ParseFrom(await protobuf.Content.ReadAsByteArrayAsync(TestContext.Current.CancellationToken));
+
+        Assert.Equal(JsonValueKind.Null, json.GetProperty("nextBefore").ValueKind);
+        Assert.False(page.HasNextBeforeUnixMs);
+    }
+
+    [Fact]
+    public async Task OpenApi_History_ListsBothContentTypes()
+    {
+        var doc = JsonDocument.Parse(await _client.GetStringAsync("/openapi/v1.json", TestContext.Current.CancellationToken));
+
+        var op = doc.RootElement.GetProperty("paths").GetProperty("/api/jobs/{jobId}/runs").GetProperty("get");
+        var content = op.GetProperty("responses").GetProperty("200").GetProperty("content");
+
+        Assert.True(content.TryGetProperty("application/json", out _));
+        Assert.True(content.TryGetProperty("application/x-protobuf", out _));
     }
 
     [Fact]

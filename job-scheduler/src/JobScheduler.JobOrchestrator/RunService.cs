@@ -7,7 +7,7 @@ namespace JobScheduler.JobOrchestrator;
 internal sealed class RunService(IJobRunRepository runs, TimeProvider timeProvider, ILogger<RunService> logger) : IRunService
 {
     // The DAL rejects values above these; checking here turns them into a 400 instead of a 500.
-    private const int MaxHistoryTake = 500;
+    private const int MaxHistoryTake = 1000;
     private const int MaxOverdueLimit = 1000;
 
     public async Task<StatusReportResult> ReportStatusAsync(RunKey run, JobRunStatus next, string? errorSummary, DateTime? occurredAt, CancellationToken ct)
@@ -83,7 +83,7 @@ internal sealed class RunService(IJobRunRepository runs, TimeProvider timeProvid
         return await runs.GetRunAsync(run, OrchestratorConsistency.RunDisplay, ct).ConfigureAwait(false);
     }
 
-    public async Task<IReadOnlyList<JobRunView>> GetHistoryAsync(Guid jobId, int take, CancellationToken ct)
+    public async Task<IReadOnlyList<JobRunView>> GetHistoryAsync(Guid jobId, int take, DateTime? before, CancellationToken ct)
     {
         if (take is < 1 or > MaxHistoryTake)
         {
@@ -92,7 +92,7 @@ internal sealed class RunService(IJobRunRepository runs, TimeProvider timeProvid
 
         OrchestratorLog.Read(logger, nameof(GetHistoryAsync), jobId, null, OrchestratorConsistency.RunHistory);
 
-        return await runs.GetRunHistoryAsync(jobId, take, ct).ConfigureAwait(false);
+        return await runs.GetRunHistoryAsync(jobId, take, before, ct).ConfigureAwait(false);
     }
 
     public async Task<IReadOnlyList<JobRunView>> GetOverdueAsync(int limit, CancellationToken ct)

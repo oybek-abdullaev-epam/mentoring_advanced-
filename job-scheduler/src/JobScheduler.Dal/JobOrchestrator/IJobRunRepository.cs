@@ -38,7 +38,8 @@ public interface IJobRunRepository
 
     // Always the named reporting replica, so history queries never compete with the claimers on the primary.
     // A shard without a reporting database falls back to its HA replica.
-    Task<IReadOnlyList<JobRunView>> GetRunHistoryAsync(Guid jobId, int take, CancellationToken ct);
+    // before is a keyset cursor (strict upper bound on ScheduledFor, UTC): ScheduledFor is unique per job (UQ_JobRun_JobId_ScheduledFor).
+    Task<IReadOnlyList<JobRunView>> GetRunHistoryAsync(Guid jobId, int take, DateTime? before, CancellationToken ct);
 
     // Asks every shard in parallel and merges by Deadline. Always the HA replica (ReadOnly), so it can be stale: a
     // candidate list only. Callers confirm each run with TryUpdateStatusAsync on the primary. Pending or Running runs

@@ -55,6 +55,13 @@ GET {{host}}/api/runs/00000000-0000-0000-0000-000000000000?jobId={{jobId}}&sched
 ### 8. History (reporting replica; it shows the run once replica lag allows)
 GET {{host}}/api/jobs/{{jobId}}/runs?take=20
 
+### 8b. History, one full page of 1000 older than a cursor (keyset paging: pass nextBefore from the previous page)
+GET {{host}}/api/jobs/{{jobId}}/runs?take=1000&before=2030-01-01T00:00:00Z
+
+### 8c. History as Protobuf (same route, content negotiation)
+GET {{host}}/api/jobs/{{jobId}}/runs?take=20
+Accept: application/x-protobuf
+
 ### 9. Overdue candidates (Eventual fan-out over all shards)
 GET {{host}}/api/runs/overdue?limit=100
 

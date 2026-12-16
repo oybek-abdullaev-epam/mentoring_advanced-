@@ -8,6 +8,9 @@
     <Project Path="src/JobScheduler.Messaging/JobScheduler.Messaging.csproj" />
     <Project Path="src/JobScheduler.Runner/JobScheduler.Runner.csproj" />
   </Folder>
+  <Folder Name="/benchmarks/">
+    <Project Path="benchmarks/JobScheduler.Benchmarks/JobScheduler.Benchmarks.csproj" />
+  </Folder>
   <Folder Name="/tests/">
     <Project Path="tests/JobScheduler.Dal.IntegrationTests/JobScheduler.Dal.IntegrationTests.csproj" />
     <Project Path="tests/JobScheduler.Dal.UnitTests/JobScheduler.Dal.UnitTests.csproj" />

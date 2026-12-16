@@ -3,6 +3,7 @@ using JobScheduler.Dal.Contracts;
 using JobScheduler.Dal.JobOrchestrator;
 using JobScheduler.JobOrchestrator.Api.Contracts;
 using Microsoft.AspNetCore.Http.HttpResults;
+using Microsoft.Net.Http.Headers;
 
 namespace JobScheduler.JobOrchestrator.Api.Endpoints;
 
@@ -25,7 +26,10 @@ internal static class OrchestratorEndpoints
 
         group.MapPost("/runs/{runId:guid}/status", ReportStatusAsync).WithName("ReportRunStatus").WithTags("Runs");
         group.MapGet("/runs/{runId:guid}", GetRunAsync).WithName("GetRun").WithTags("Runs");
-        group.MapGet("/jobs/{jobId:guid}/runs", GetHistoryAsync).WithName("GetRunHistory").WithTags("Runs");
+        group.MapGet("/jobs/{jobId:guid}/runs", GetHistoryAsync)
+            .WithName("GetRunHistory")
+            .WithTags("Runs")
+            .Produces<RunHistoryPageResponse>(StatusCodes.Status200OK, "application/json", ProtobufResult.ContentType);
         group.MapGet("/runs/overdue", GetOverdueAsync).WithName("GetOverdueRuns").WithTags("Runs");
         group.MapPost("/runs/overdue/timeout", TimeOutOverdueAsync).WithName("TimeOutOverdueRuns").WithTags("Runs");
 
@@ -117,8 +121,33 @@ internal static class OrchestratorEndpoints
         return run is null ? TypedResults.NotFound() : TypedResults.Ok(run);
     }
 
-    private static async Task<Ok<JobRunView[]>> GetHistoryAsync(Guid jobId, IRunService runs, CancellationToken ct, int take = 20) =>
-        TypedResults.Ok((await runs.GetHistoryAsync(jobId, take, ct)).ToArray());
+    // before is read as text for the same reason as scheduledFor above.
+    private static async Task<Results<Ok<RunHistoryPageResponse>, ProtobufResult, ValidationProblem>> GetHistoryAsync(
+        Guid jobId,
+        string? before,
+        HttpContext http,
+        IRunService runs,
+        CancellationToken ct,
+        int take = 20)
+    {
+        DateTime? cursor = null;
+        if (before is not null)
+        {
+            if (!TryParseUtc(before, out var parsed))
+            {
+                return TypedResults.ValidationProblem(Error("before", "before must be UTC, ending with 'Z'."));
+            }
+
+            cursor = parsed;
+        }
+
+        var page = await runs.GetHistoryAsync(jobId, take, cursor, ct);
+
+        http.Response.Headers.Append(HeaderNames.Vary, HeaderNames.Accept);
+        return http.Request.Headers.Accept.ToString().Contains(ProtobufResult.ContentType, StringComparison.OrdinalIgnoreCase)
+            ? new ProtobufResult(RunHistoryMapper.ToProtobuf(jobId, page, take))
+            : TypedResults.Ok(RunHistoryMapper.ToJson(jobId, page, take));
+    }
 
     private static async Task<Ok<JobRunView[]>> GetOverdueAsync(IRunService runs, CancellationToken ct, int limit = 100) =>
         TypedResults.Ok((await runs.GetOverdueAsync(limit, ct)).ToArray());

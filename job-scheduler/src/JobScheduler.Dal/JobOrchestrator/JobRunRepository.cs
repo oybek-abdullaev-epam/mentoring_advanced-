@@ -13,7 +13,7 @@ namespace JobScheduler.Dal.JobOrchestrator;
 public sealed class JobRunRepository(IShardedSqlConnectionFactory connections, TimeProvider timeProvider, ILogger<JobRunRepository> logger) : IJobRunRepository
 {
     private const int MaxClaimBatchSize = 1000;
-    private const int MaxHistoryTake = 500;
+    private const int MaxHistoryTake = 1000;
     private const int MaxOverdueLimit = 1000;
 
     // UPDLOCK keeps the selected rows locked until commit, so no other claimer can pick (or update) them meanwhile.
@@ -118,7 +118,7 @@ public sealed class JobRunRepository(IShardedSqlConnectionFactory connections, T
     private const string GetRunHistorySql = """
         SELECT TOP (@Take) Id, JobId, ScheduledFor, Status, ServiceBusSequenceNumber, Deadline, StartedAt, FinishedAt, ErrorSummary, CreatedAt
         FROM dbo.JobRun
-        WHERE JobId = @JobId
+        WHERE JobId = @JobId AND (@Before IS NULL OR ScheduledFor < @Before)
         ORDER BY ScheduledFor DESC;
         """;
 
@@ -296,17 +296,21 @@ public sealed class JobRunRepository(IShardedSqlConnectionFactory connections, T
         return view;
     }
 
-    public async Task<IReadOnlyList<JobRunView>> GetRunHistoryAsync(Guid jobId, int take, CancellationToken ct)
+    public async Task<IReadOnlyList<JobRunView>> GetRunHistoryAsync(Guid jobId, int take, DateTime? before, CancellationToken ct)
     {
         ArgumentOutOfRangeException.ThrowIfLessThan(take, 1);
         ArgumentOutOfRangeException.ThrowIfGreaterThan(take, MaxHistoryTake);
+        if (before is { } cursor)
+        {
+            DateTimeGuard.ThrowIfLocal(cursor, nameof(before));
+        }
 
         ConsistencyLog.Decision(logger, nameof(GetRunHistoryAsync), ConsistencyResolver.Fixed(DbRole.Reporting));
 
         var route = connections.Resolve(jobId);
         var history = await connections.ForShard(route.ShardId).ExecuteAsync<IReadOnlyList<JobRunView>>(DbRole.Reporting, async (connection, _, token) =>
         {
-            var rows = await connection.QueryAsync<JobRunView>(new CommandDefinition(GetRunHistorySql, new { JobId = jobId, Take = take }, cancellationToken: token)).ConfigureAwait(false);
+            var rows = await connection.QueryAsync<JobRunView>(new CommandDefinition(GetRunHistorySql, new { JobId = jobId, Take = take, Before = before }, cancellationToken: token)).ConfigureAwait(false);
             return rows.AsList();
         }, ct).ConfigureAwait(false);
 

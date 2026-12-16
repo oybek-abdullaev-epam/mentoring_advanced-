@@ -32,6 +32,14 @@ internal sealed class FakeRunService : IRunService
 
     public RunKey? LastRead { get; private set; }
 
+    public int? LastHistoryTake { get; private set; }
+
+    public DateTime? LastHistoryBefore { get; private set; }
+
+    public int HistoryCalls { get; private set; }
+
+    public IReadOnlyList<JobRunView> HistoryRuns { get; set; } = [];
+
     public Task<StatusReportResult> ReportStatusAsync(RunKey run, JobRunStatus next, string? errorSummary, DateTime? occurredAt, CancellationToken ct)
     {
         LastReported = run;
@@ -48,10 +56,15 @@ internal sealed class FakeRunService : IRunService
         return Task.FromResult<JobRunView?>(null);
     }
 
-    public Task<IReadOnlyList<JobRunView>> GetHistoryAsync(Guid jobId, int take, CancellationToken ct) =>
-        take is < 1 or > 500
+    public Task<IReadOnlyList<JobRunView>> GetHistoryAsync(Guid jobId, int take, DateTime? before, CancellationToken ct)
+    {
+        HistoryCalls++;
+        LastHistoryTake = take;
+        LastHistoryBefore = before;
+        return take is < 1 or > 1000
             ? throw new OrchestratorValidationException("take", "out of range")
-            : Task.FromResult<IReadOnlyList<JobRunView>>([]);
+            : Task.FromResult(HistoryRuns);
+    }
 
     public Task<IReadOnlyList<JobRunView>> GetOverdueAsync(int limit, CancellationToken ct) => Task.FromResult<IReadOnlyList<JobRunView>>([]);
 

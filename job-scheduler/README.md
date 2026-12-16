@@ -28,8 +28,11 @@ job-scheduler/
   src/JobScheduler.JobManager.Api/         # PL: minimal API, http://localhost:5101; job outbox relay worker (Workers/); Dockerfile
   src/JobScheduler.JobOrchestrator/        # BL of Job Orchestrator (UC 2.1): snapshot, scheduler and run services, OrchestratorConsistency
   src/JobScheduler.JobOrchestrator.Api/    # PL: minimal API, http://localhost:5102; consumers, claim loop, run outbox relay, stuck-run loop (Workers/); Dockerfile
+    Contracts/                 # run history response types, RunHistoryMapper, ProtobufResult
+    Protos/                    # run_history.proto (history page in Protobuf, compiled by Grpc.Tools, messages only)
   src/JobScheduler.Messaging/              # Service Bus: options, entity names, message factory, publisher, consumer base, RunStatusMessage
   src/JobScheduler.Runner/                 # Worker Service (no HTTP, no DAL): executes ExecuteJob messages and reports status; Dockerfile
+  benchmarks/JobScheduler.Benchmarks/      # console tool: JSON vs Protobuf history (quick, benchmark, http, load); built by dotnet build, no tests
   tests/JobScheduler.Dal.UnitTests/
   tests/JobScheduler.Dal.IntegrationTests/
   tests/JobScheduler.JobManager.Tests/        # BL and API tests with fakes, no Azure needed
@@ -56,6 +59,16 @@ dotnet test -- --filter-class "JobScheduler.Messaging.Tests.*"
 dotnet test -- --filter-class "JobScheduler.Runner.Tests.*"
 ```
 Integration tests report **skipped** (not failed) when Azure SQL is not configured. All other tests use fakes and always run; none of them touches Azure or Service Bus.
+
+### Benchmarks
+`benchmarks/JobScheduler.Benchmarks` compares the JSON and Protobuf forms of the run history on the API's own mapper, proto types and JSON options. It needs no Azure access: the `http` and `load` modes host the real Job Orchestrator API on Kestrel loopback with fake services. Always run it with `-c Release`; the output header warns when the build is not Release.
+```bash
+dotnet run -c Release --project benchmarks/JobScheduler.Benchmarks -- quick       # payload bytes and mean (de)serialize time at 100/500/1000 records
+dotnet run -c Release --project benchmarks/JobScheduler.Benchmarks -- benchmark   # BenchmarkDotNet with allocations, a few minutes
+dotnet run -c Release --project benchmarks/JobScheduler.Benchmarks -- http        # status, content type and body bytes from the real API
+dotnet run -c Release --project benchmarks/JobScheduler.Benchmarks -- load        # 1,000 concurrent downloaders, JSON then Protobuf
+```
+Options: `--out <dir>` also writes `<dir>/<mode>.md`; for `load`, `--users` (default 1000), `--requests-per-user` (default 5) and `--take` (default 1000), e.g. `-- load --users 50 --requests-per-user 2` for a quick smoke run. On macOS the default `kern.ipc.somaxconn` of 128 can reset connections at 1,000 users; raise it (`sudo sysctl -w kern.ipc.somaxconn=2048`) before a full `load` run. The measured results are in [`07-serialization-comparison/docs/`](../07_scaling_Io/07-serialization-comparison/docs/comparison-report.md).
 
 ## Transient-error retry
 Every repository method runs through `ISqlConnectionFactory.ExecuteAsync`, which retries transient SQL errors (failover, reconfiguration, replica query termination, deadlock) on a new connection with a [Polly](https://github.com/App-vNext/Polly) exponential backoff. Tune it under `JobSchedulerDal:Retry`:
@@ -219,6 +232,10 @@ The `http` profile opens the Swagger UI in Development. Each API also has a `.ht
 - **Job Orchestrator** has no user header. Optional settings under `JobOrchestrator:Scheduler`: `ClaimBatchSize` (default `100`, 1–1000), `RunLease` (default `00:05:00`, above zero), `LookAhead` (default `00:01:00`, zero to 10 minutes) and `ClaimInterval` (default `00:00:05`, above zero); the other keys are in [Messaging and workers](#messaging-and-workers). Invalid values fail when the options are first read.
 - **Errors:** validation and bad requests return `400`, a duplicate job name `409`, an unknown job, snapshot, run or shard `404`. On the Orchestrator, a run that changed between the read and the CAS returns `409`, and a status transition that is not allowed returns `422`; both bodies carry the current status.
 - **Endpoint rules:** the Job Manager BL requires an absolute `https` endpoint for the job, although the DAL accepts `http` as well. `scheduledFor` on run endpoints must be UTC (`Z`), because it is the partition key.
+- **Run history:** `GET /api/jobs/{jobId}/runs?take=20&before=2030-01-01T00:00:00Z` reads the reporting replica (`Eventual`), newest first.
+  - `take` is 1–1000 (default 20), otherwise `400`.
+  - `before` is a keyset cursor: a UTC timestamp ending with `Z`, otherwise `400`. The page returns `nextBefore` (the `ScheduledFor` of its last run) only when it is full; pass it as `before` to read the next page.
+  - The response is JSON by default (`jobId`, `items`, `nextBefore`). `Accept: application/x-protobuf` returns the same page as Protobuf ([`run_history.proto`](src/JobScheduler.JobOrchestrator.Api/Protos/run_history.proto): GUIDs as 16 bytes in big-endian order, times as Unix milliseconds). Every response has `Vary: Accept`. Design and measurements: [solution document](../07_scaling_Io/03-home-task-solution.md).
 - **Run status report:** `POST /api/runs/{runId}/status` reads the run on the primary, checks the transition, runs the CAS with the server clock as the occurrence time, and releases the singleton lock on a terminal status. A `Failed` or `TimedOut` status also writes the `NotifyFailure` outbox row of the same transaction. The status consumer uses the same path with the Runner's times (`ApplyStatusEventAsync`). `POST /api/runs/overdue/timeout` lists overdue runs from the replicas and confirms each one with a CAS on the primary. `POST /api/shards/{shardId}/claims` runs one claim (including the look-ahead) on a shard by hand; the claim loop does the same every `ClaimInterval`.
 
 ## Lessons that touched this
@@ -228,3 +245,4 @@ The `http` profile opens the Swagger UI in Development. Each API also has a `.ht
 | 4.3 Partitioning and sharding | `job-orchestrator` sharded by `JobId` (2 shards, 64 buckets); `JobRun` and `JobRunOutbox` partitioned by day with a maintenance procedure; shard- and partition-aware DAL that logs bucket, shard and partition | [../04_03_distributed_data_partitioning_and_sharding/03-home-task-solution.md](../04_03_distributed_data_partitioning_and_sharding/03-home-task-solution.md) |
 | 4.4 Consistency and consensus | `ConsistencyLevel` (`Strong`, `Eventual`, `ReadAfterWrite`) replaces `ReadConsistency`; DAL ReadAfterWrite tracker and consistency log 1006; Job Manager and Job Orchestrator Business Logic with minimal APIs and Swagger | [../04_04_distrubuted_data_consistency_and_consensus/03-home-task-solution.md](../04_04_distrubuted_data_consistency_and_consensus/03-home-task-solution.md) |
 | 6 Application scaling | Event-driven UC 1.1 and hybrid UC 2.1 on Azure Service Bus: `JobScheduler.Messaging`, background workers in both APIs (outbox relays, consumers, claim loop with a 60 s look-ahead, stuck-run loop), the `JobScheduler.Runner` worker service, failure outbox rows (`LockFailed`, `Failed`, `TimedOut`), Dockerfiles and a Container Apps guide | [../06_application_scaling/03-home-task-solution.md](../06_application_scaling/03-home-task-solution.md) |
+| 7 IO layer scaling | Run history for 1,000 concurrent downloaders: keyset paging (`before`, `nextBefore`, `take` 1–1000), a lean shared response shape, Protobuf on the same route through `Accept: application/x-protobuf` (`Vary: Accept`), `run_history.proto`, and the `JobScheduler.Benchmarks` measurement tool | [../07_scaling_Io/03-home-task-solution.md](../07_scaling_Io/03-home-task-solution.md) |
