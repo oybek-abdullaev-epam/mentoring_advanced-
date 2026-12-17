@@ -10,6 +10,8 @@ public sealed class RunnerOptions
 
     public int MaxConcurrentCalls { get; set; } = 16;
 
+    public TimeSpan LongRunningThreshold { get; set; } = TimeSpan.FromSeconds(30);
+
     // The consumer takes its concurrency at registration time, so the value is read and checked here, at startup.
     public static RunnerOptions Bind(IConfiguration configuration)
     {
@@ -21,6 +23,11 @@ public sealed class RunnerOptions
         {
             throw new InvalidOperationException(
                 $"{SectionName}:MaxConcurrentCalls must be between 1 and {MaxAllowedConcurrentCalls}.");
+        }
+
+        if (options.LongRunningThreshold <= TimeSpan.Zero)
+        {
+            throw new InvalidOperationException($"{SectionName}:LongRunningThreshold must be greater than zero.");
         }
 
         return options;

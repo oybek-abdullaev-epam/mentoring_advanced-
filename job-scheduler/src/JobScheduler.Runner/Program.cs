@@ -11,5 +11,6 @@ builder.Logging.AddSimpleConsole(o =>
 });
 
 builder.Services.AddRunner(builder.Configuration);
+builder.Services.AddRunnerTelemetry(builder.Configuration);
 
 builder.Build().Run();

@@ -102,6 +102,7 @@ Define `<CS>` = `Server=tcp:sql-jobscheduler-<suffix>-eus.database.windows.net,1
 
 - `Development` turns on Swagger/OpenAPI and Debug logs of `JobScheduler.*` for the demo (4001, 4004 and the DAL's shard lines).
 - The Runner has **no** DAL keys: it never touches SQL.
+- The [monitoring guide](../azure-monitoring/README.md) later adds `APPLICATIONINSIGHTS_CONNECTION_STRING` and `Runner__LongRunningThreshold` to `ca-runner`.
 - All other keys keep their defaults (spec §7): `Messaging__MaxConcurrentCalls` 8, `JobOrchestrator__Scheduler__LookAhead` 1 min, `ClaimInterval` 5 s, `Runner__MaxConcurrentCalls` 16, and so on. Override them only if a demo scenario needs it.
 
 ### 4. Evidence

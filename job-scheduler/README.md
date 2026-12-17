@@ -21,6 +21,7 @@ job-scheduler/
     grant-app-identity.sql     # -v IdentityName=…: contained user + db_datareader/db_datawriter for the apps' managed identity (idempotent)
   infra/azure-sql/             # README.md — step-by-step Azure Portal setup guide (manual, no IaC)
   infra/azure-container-apps/  # README.md — Portal guide: Service Bus, managed identity, ACR, Container Apps (manual, no IaC)
+  infra/azure-monitoring/      # README.md — Portal guide: Application Insights, Runner metrics, alerts, dashboard (manual, no IaC)
   src/JobScheduler.Dal/        # Connections, Common, Contracts, Consistency, JobDetails, JobOrchestrator, Sharding, DependencyInjection
     Consistency/               # ConsistencyResolver, IReadAfterWriteTracker, MemoryReadAfterWriteTracker, ConsistencyLog
     Sharding/                  # ShardMap, ShardResolver, PartitionKeys, ShardedSqlConnectionFactory
@@ -31,7 +32,7 @@ job-scheduler/
     Contracts/                 # run history response types, RunHistoryMapper, ProtobufResult
     Protos/                    # run_history.proto (history page in Protobuf, compiled by Grpc.Tools, messages only)
   src/JobScheduler.Messaging/              # Service Bus: options, entity names, message factory, publisher, consumer base, RunStatusMessage
-  src/JobScheduler.Runner/                 # Worker Service (no HTTP, no DAL): executes ExecuteJob messages and reports status; Dockerfile
+  src/JobScheduler.Runner/                 # Worker Service (no HTTP, no DAL): executes ExecuteJob messages and reports status; RunnerMetrics; Dockerfile
   benchmarks/JobScheduler.Benchmarks/      # console tool: JSON vs Protobuf history (quick, benchmark, http, load); built by dotnet build, no tests
   tests/JobScheduler.Dal.UnitTests/
   tests/JobScheduler.Dal.IntegrationTests/
@@ -192,9 +193,23 @@ An exception in one iteration of a loop is logged (4102 or 4203) and the loop go
 | `JobOrchestrator:Relay:Interval` / `BatchSize` | `JobOrchestrator__Relay__Interval` / `…__BatchSize` | `00:00:01` / `100` | above zero / 1–1000 |
 | `JobOrchestrator:StuckRuns:Interval` / `Limit` | `JobOrchestrator__StuckRuns__Interval` / `…__Limit` | `00:00:10` / `1000` | above zero / 1–1000 |
 | `Runner:MaxConcurrentCalls` | `Runner__MaxConcurrentCalls` | `16` | 1–64 |
+| `Runner:LongRunningThreshold` | `Runner__LongRunningThreshold` | `00:00:30` | above zero; a run longer than this counts in `runner.tasks.long_running` |
+| `APPLICATIONINSIGHTS_CONNECTION_STRING` | same | none | Runner only; empty = metrics are not exported ([Metrics](#metrics)) |
 | (identity) | `AZURE_CLIENT_ID` | none | client id of a user-assigned managed identity; without it `DefaultAzureCredential` uses your `az login` locally |
 
 The identity needs *Azure Service Bus Data Sender* and *Data Receiver* on the namespace (locally, *Data Owner* is simplest). Setup: [Container Apps guide](infra/azure-container-apps/README.md). A demonstration of both use cases with log queries: [demo runbook](../06_application_scaling/04-demo.md).
+
+## Metrics
+The Runner records four instruments on the meter **`JobScheduler.Runner`** (`RunnerMetrics`). They have **no tags**, so the number of time series stays fixed. They are recorded once per run, next to log 5003, before `RunCompleted` is published. A skipped run (5002), a run cut short by host shutdown and an abandoned message record nothing.
+
+| Instrument | Kind | Unit | Recorded |
+|---|---|---|---|
+| `runner.tasks.processed` | Counter | `{task}` | every run whose endpoint call finished, succeeded or failed |
+| `runner.tasks.failed` | Counter | `{task}` | the run finished `Failed` (non-2xx, exception, or time-out at the deadline) |
+| `runner.tasks.long_running` | Counter | `{task}` | the run took longer than `Runner:LongRunningThreshold` |
+| `runner.task.duration` | Histogram | `ms` | start to end of the endpoint call (same value as `duration` in 5003) |
+
+When `APPLICATIONINSIGHTS_CONNECTION_STRING` is set, OpenTelemetry exports **only these metrics** (no traces, no logs) to Application Insights with the Azure Monitor exporter. It authenticates with the same `DefaultAzureCredential` as Service Bus, so the identity needs *Monitoring Metrics Publisher* on the Application Insights resource, which keeps local authentication disabled. Export runs on a background timer and never blocks a run. Without the variable (local runs, tests) nothing is exported. Setup, alerts and dashboard: [monitoring guide](infra/azure-monitoring/README.md).
 
 ## Run the services
 The two APIs are ASP.NET Core minimal APIs; the Runner is a Worker Service. Design: solution documents [§3 (APIs)](../04_04_distrubuted_data_consistency_and_consensus/03-home-task-solution.md#3-business-logic-and-presentation-layer) and [§4 (processing)](../06_application_scaling/03-home-task-solution.md#4-decision).
@@ -246,3 +261,4 @@ The `http` profile opens the Swagger UI in Development. Each API also has a `.ht
 | 4.4 Consistency and consensus | `ConsistencyLevel` (`Strong`, `Eventual`, `ReadAfterWrite`) replaces `ReadConsistency`; DAL ReadAfterWrite tracker and consistency log 1006; Job Manager and Job Orchestrator Business Logic with minimal APIs and Swagger | [../04_04_distrubuted_data_consistency_and_consensus/03-home-task-solution.md](../04_04_distrubuted_data_consistency_and_consensus/03-home-task-solution.md) |
 | 6 Application scaling | Event-driven UC 1.1 and hybrid UC 2.1 on Azure Service Bus: `JobScheduler.Messaging`, background workers in both APIs (outbox relays, consumers, claim loop with a 60 s look-ahead, stuck-run loop), the `JobScheduler.Runner` worker service, failure outbox rows (`LockFailed`, `Failed`, `TimedOut`), Dockerfiles and a Container Apps guide | [../06_application_scaling/03-home-task-solution.md](../06_application_scaling/03-home-task-solution.md) |
 | 7 IO layer scaling | Run history for 1,000 concurrent downloaders: keyset paging (`before`, `nextBefore`, `take` 1–1000), a lean shared response shape, Protobuf on the same route through `Accept: application/x-protobuf` (`Vary: Accept`), `run_history.proto`, and the `JobScheduler.Benchmarks` measurement tool | [../07_scaling_Io/03-home-task-solution.md](../07_scaling_Io/03-home-task-solution.md) |
+| 8 Logging and monitoring | Runner custom metrics (`runner.tasks.processed`, `.failed`, `.long_running`, `runner.task.duration`) exported to Application Insights; `Runner:LongRunningThreshold`; a Portal guide for alerts and a dashboard | none (evidence only): [monitoring guide](infra/azure-monitoring/README.md), [screenshots](../08_logging_and_monitoring/evidence/) |

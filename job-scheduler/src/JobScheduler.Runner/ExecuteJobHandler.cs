@@ -11,6 +11,7 @@ namespace JobScheduler.Runner;
 internal sealed class ExecuteJobHandler(
     IHttpClientFactory httpClientFactory,
     RunStatusPublisher statusPublisher,
+    RunnerMetrics metrics,
     TimeProvider time,
     ILogger<ExecuteJobHandler> logger) : IMessageHandler
 {
@@ -78,7 +79,9 @@ internal sealed class ExecuteJobHandler(
         }
 
         var finishedAt = Now();
-        RunnerLog.RunCompleted(logger, run.RunId, outcome.Status.ToString(), outcome.HttpStatusCode, (long)(finishedAt - startedAt).TotalMilliseconds);
+        var duration = finishedAt - startedAt;
+        RunnerLog.RunCompleted(logger, run.RunId, outcome.Status.ToString(), outcome.HttpStatusCode, (long)duration.TotalMilliseconds);
+        metrics.RecordCompleted(outcome.Status, duration);
 
         await PublishCompletedAsync(run, deadline, startedAt, finishedAt, outcome, ct).ConfigureAwait(false);
         return MessageDisposition.AlreadySettled;

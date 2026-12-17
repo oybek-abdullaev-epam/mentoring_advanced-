@@ -1,8 +1,11 @@
+using System.Diagnostics.Metrics;
 using System.Net;
 using System.Text.Json;
 using JobScheduler.Dal.Common;
 using JobScheduler.Dal.Contracts;
 using JobScheduler.Messaging;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Diagnostics.Metrics.Testing;
 using Microsoft.Extensions.Logging.Testing;
 using Microsoft.Extensions.Options;
 using NSubstitute;
@@ -95,6 +98,13 @@ internal sealed class RunnerHarness
 
     public Func<CancellationToken, Task> CompleteAction { get; set; } = _ => Task.CompletedTask;
 
+    public IMeterFactory MeterFactory { get; } = new ServiceCollection().AddMetrics().BuildServiceProvider().GetRequiredService<IMeterFactory>();
+
+    public TimeSpan LongRunningThreshold { get; set; } = TimeSpan.FromSeconds(30);
+
+    public MetricCollector<T> Collect<T>(string instrument) where T : struct =>
+        new(MeterFactory, RunnerMetrics.MeterName, instrument);
+
     public ExecuteJobHandler CreateHandler()
     {
         var attempt = 0;
@@ -121,6 +131,7 @@ internal sealed class RunnerHarness
         return new ExecuteJobHandler(
             factory,
             new RunStatusPublisher(Publisher, Options.Create(new MessagingOptions())),
+            new RunnerMetrics(MeterFactory, new RunnerOptions { LongRunningThreshold = LongRunningThreshold }),
             Time,
             Logger);
     }
